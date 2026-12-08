@@ -24,11 +24,22 @@ def _annotate(job: Job, criteria: Criteria) -> None:
     Tier 2 = everything else. Sort is (tier, -score), so Tier 1 always leads.
     """
     flags = list(job.flags)
+    penalty = getattr(criteria, "remote_penalty", 15)
 
-    # Remote not confirmed → flag + penalize (user is remote-first).
-    if job.workplace not in ("remote", "hybrid") and job.remote is not True:
+    # Remote: what the posting page says (verify.py) beats source heuristics.
+    rv = job.remote_verified
+    if rv == "onsite":
+        flags.append("onsite")
+        job.score = max(0, job.score - penalty)
+    elif rv == "hybrid":
+        flags.append("hybrid")
+    elif job.workplace not in ("remote", "hybrid") and job.remote is not True:
+        # Remote not confirmed → flag + penalize (user is remote-first).
         flags.append("remote unconfirmed")
-        job.score = max(0, job.score - getattr(criteria, "remote_penalty", 15))
+        job.score = max(0, job.score - penalty)
+
+    if job.link_ok is False:
+        flags.append(f"link {job.link_note or 'unverified'}")
 
     # Staffing / consulting body-shop → flag + penalize.
     is_staffing, why = detect_staffing(
@@ -166,3 +177,13 @@ def rank(jobs: list[Job], criteria: Criteria) -> list[Job]:
     # Tier 1 (LinkedIn/Indeed/ZipRecruiter) first, then by score within each tier.
     kept.sort(key=lambda j: (j.tier, -j.score))
     return kept
+
+
+def rescore(jobs: list[Job], criteria: Criteria) -> None:
+    """Recompute score, flags and tier in place after verify.py updated a job
+    (e.g. the posting page confirmed remote). No min_score filter: these jobs
+    already passed it, and demotion must never silently drop one."""
+    for job in jobs:
+        job.flags = []
+        job.score, job.reason = rule_score(job, criteria)
+        _annotate(job, criteria)

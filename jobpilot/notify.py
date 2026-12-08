@@ -136,6 +136,44 @@ def _link_html(statuses, url) -> str:
             f'⚠ Link unverified ({html.escape(note)}) — may be expired</div>')
 
 
+_EMPLOYER_LABEL = {
+    "direct": ("Direct employer", "#1a7f37"),
+    "consultancy": ("Consultancy", "#cf222e"),
+}
+_REMOTE_LABEL = {
+    "remote": ("Remote (posting confirms)", "#1a7f37"),
+    "hybrid": ("Hybrid (posting says)", "#9a6700"),
+    "onsite": ("On-site (posting says)", "#cf222e"),
+}
+
+
+def dashboard_url(dedup_key: str = "") -> str:
+    base = os.environ.get("JOBPILOT_DASHBOARD_URL", "http://127.0.0.1:8765").rstrip("/")
+    return f"{base}/job/{dedup_key}" if dedup_key else base
+
+
+def _verified_html(j) -> str:
+    """One line of what verify.py learned from the posting page."""
+    bits = []
+    emp = getattr(j, "employer_type", "")
+    if emp:
+        label, color = _EMPLOYER_LABEL.get(emp, ("Employer unverified", "#57606a"))
+        why = getattr(j, "employer_reason", "")
+        title = f' title="{html.escape(why)}"' if why else ""
+        bits.append(f'<span style="color:{color};"{title}>\U0001f3e2 {label}</span>')
+    rv = getattr(j, "remote_verified", "")
+    if rv in _REMOTE_LABEL:
+        label, color = _REMOTE_LABEL[rv]
+        bits.append(f'<span style="color:{color};">\U0001f3e0 {label}</span>')
+    ats = getattr(j, "ats", "")
+    if ats and ats != "other":
+        bits.append(f'<span style="color:#57606a;">\U0001f4dd applies via {html.escape(ats.title())}</span>')
+    if not bits:
+        return ""
+    return ('<div style="font-size:13px;margin-top:6px;">'
+            + " &nbsp;·&nbsp; ".join(bits) + "</div>")
+
+
 def _job_card_html(j, statuses) -> str:
     color = _score_color(j.score)
     comp_html = (f'<div style="color:#1a7f37;font-size:13px;font-weight:600;margin-top:6px;">\U0001f4b0 {html.escape(j.comp)}</div>'
@@ -150,12 +188,14 @@ def _job_card_html(j, statuses) -> str:
         f'<td style="vertical-align:top;text-align:right;padding:0;white-space:nowrap;"><span style="display:inline-block;background:{color};color:#ffffff;border-radius:20px;padding:3px 11px;font-size:13px;font-weight:700;">{j.score}</span></td>'
         '</tr></table>'
         f'{_flag_badges_html(j.flags)}'
+        f'{_verified_html(j)}'
         f'{comp_html}'
         f'<div style="color:#57606a;font-size:13px;margin-top:6px;">\U0001f552 Posted: {html.escape(_fmt_posted(j.posted_at))}</div>'
         f'<div style="color:#57606a;font-size:13px;margin-top:2px;">\U0001f4cb {html.escape(j.source)}{board_html} &nbsp;\u00b7&nbsp; \u2705 {html.escape(_humanize_reason(j.reason))}</div>'
         f'{_link_html(statuses, j.url)}'
         f'<div style="font-size:13px;line-height:1.55;margin-top:10px;">{html.escape(_snippet(j.description, 500))}</div>'
-        f'<div style="margin-top:12px;"><a href="{html.escape(j.url)}" style="display:inline-block;background:#1f883d;color:#ffffff;text-decoration:none;padding:8px 16px;border-radius:6px;font-size:13px;font-weight:600;">Apply / View posting \u2192</a></div>'
+        f'<div style="margin-top:12px;"><a href="{html.escape(j.url)}" style="display:inline-block;background:#1f883d;color:#ffffff;text-decoration:none;padding:8px 16px;border-radius:6px;font-size:13px;font-weight:600;">Apply / View posting \u2192</a>'
+        f' &nbsp;<a href="{html.escape(dashboard_url(j.dedup_key))}" style="font-size:13px;color:#0969da;">Open in dashboard</a></div>'
         '</div>'
     )
 
@@ -251,11 +291,16 @@ def notify_run(result, *, want_desktop: bool = True, want_email: bool = True,
     if want_email and n > 0:
         statuses = None
         if want_validate:
-            try:
-                from .linkcheck import check_links
-                statuses = check_links([j.url for j in jobs])
-            except Exception as exc:
-                log.warning("link validation skipped (%s)", exc)
+            # verify.py already fetched most postings; only re-check the rest.
+            statuses = {j.url: (bool(j.link_ok), j.link_note or "unverified")
+                        for j in jobs if getattr(j, "link_ok", None) is not None}
+            unchecked = [j.url for j in jobs if j.url not in statuses]
+            if unchecked:
+                try:
+                    from .linkcheck import check_links
+                    statuses.update(check_links(unchecked))
+                except Exception as exc:
+                    log.warning("link validation skipped (%s)", exc)
         if send_email(subject, _text(jobs, run_dt, statuses),
                       _html(jobs, run_dt, statuses)):
             fired.append("email")

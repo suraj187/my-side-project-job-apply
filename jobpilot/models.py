@@ -37,6 +37,15 @@ class Job:
     flags: list[str] = field(default_factory=list)
     tier: int = 2                    # 1 = LinkedIn/Indeed/ZipRecruiter, 2 = other
 
+    # Filled in by verify.py from the posting page itself:
+    ats: str = ""                    # "greenhouse" | "lever" | "workday" | ...
+    remote_verified: str = ""        # "remote" | "hybrid" | "onsite" | "unknown"
+    salary: str = ""                 # salary as stated on the posting
+    employer_type: str = ""          # "direct" | "consultancy" | "unknown"
+    employer_reason: str = ""
+    link_ok: Optional[bool] = None   # None = not checked
+    link_note: str = ""
+
     @property
     def dedup_key(self) -> str:
         """Stable key so the same role from two sources collapses to one row."""
@@ -54,5 +63,6 @@ class Job:
         d.pop("raw", None)
         d["flags"] = ",".join(self.flags)
         d["remote"] = None if self.remote is None else int(self.remote)
+        d["link_ok"] = None if self.link_ok is None else int(self.link_ok)
         d["dedup_key"] = self.dedup_key
         return d

@@ -92,6 +92,11 @@ def run(settings: Settings, db_path: str, digest_dir: str = ".",
     db = DB(db_path)
     new_jobs: list[Job] = []
     try:
+        # 4b. Verify jobs we haven't seen before against the posting page itself
+        # (remote, salary, direct employer vs consultancy, live link, ATS).
+        if not dry_run and getattr(settings.criteria, "verify_postings", True):
+            kept = _verify_new(kept, db, settings.criteria)
+
         for job in kept:
             if db.upsert(job):
                 new_jobs.append(job)
@@ -120,6 +125,55 @@ def run(settings: Settings, db_path: str, digest_dir: str = ".",
     digest_path = _write_digest(new_jobs, digest_dir)
     return RunResult(fetched=fetched, after_filter=len(kept),
                      new_jobs=new_jobs, digest_path=digest_path)
+
+
+def _verify_new(kept: list[Job], db: DB, criteria) -> list[Job]:
+    """Verify not-yet-stored jobs; drop consultancies; rescore what changed.
+
+    Known jobs were verified when first stored, so they're passed through.
+    A company the user marked in the dashboard is honored without a fetch.
+    """
+    from .rank import rescore
+    from .verify import apply_verification, verify_jobs
+
+    drop_consult = getattr(criteria, "drop_consultancies", True)
+    out: list[Job] = []
+    to_check: list[Job] = []
+    for job in kept:
+        if db.is_known(job.dedup_key):
+            out.append(job)
+            continue
+        cached = db.company_verdict(job.company)
+        if cached is not None and cached["verdict"] == "consultancy" and drop_consult:
+            log.info("drop %s @ %s: consultancy (%s, %s)", job.title, job.company,
+                     cached["reason"], cached["source"])
+            continue
+        to_check.append(job)
+
+    results = verify_jobs(to_check, criteria)
+    checked: list[Job] = []
+    for job in to_check:
+        v = results.get(job.dedup_key)
+        if v is None:
+            out.append(job)
+            continue
+        cached = db.company_verdict(job.company)
+        if cached is not None and cached["source"] == "user":
+            v.employer_type, v.employer_reason = cached["verdict"], "marked by you"
+        elif v.employer_type in ("direct", "consultancy"):
+            db.set_company_verdict(job.company, v.employer_type, v.employer_reason)
+        if v.employer_type == "consultancy" and drop_consult:
+            log.info("drop %s @ %s: consultancy (%s)", job.title, job.company,
+                     v.employer_reason)
+            continue
+        apply_verification(job, v)
+        checked.append(job)
+
+    rescore(checked, criteria)
+    out.extend(checked)
+    out.sort(key=lambda j: (j.tier, -j.score))
+    log.info("verified %d new posting(s)", len(to_check))
+    return out
 
 
 def _write_digest(new_jobs: list[Job], digest_dir: str) -> str:

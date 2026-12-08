@@ -54,6 +54,9 @@ class Criteria:
         default_factory=lambda: list(_DEFAULT_TIER1_PUBLISHERS))
     remote_penalty: int = 15       # score hit when remote isn't confirmed
     staffing_penalty: int = 20     # score hit for staffing/consulting firms
+    # Fetch each new posting to verify remote/salary/employer (verify.py).
+    verify_postings: bool = True
+    drop_consultancies: bool = True   # drop jobs verified as consultancy/staffing
     llm: LLMConfig = field(default_factory=LLMConfig)
 
 

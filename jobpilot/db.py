@@ -1,10 +1,16 @@
-"""SQLite storage. Tracks every job by dedup_key so runs only surface what's new."""
+"""SQLite storage. Tracks every job by dedup_key so runs only surface what's new.
+
+Also holds the apply-workflow state the dashboard edits (status, tailored
+resume, applied date) and a per-company verdict cache (direct employer vs
+consultancy) that the user can override.
+"""
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 from .models import Job
 
@@ -29,6 +35,14 @@ CREATE TABLE IF NOT EXISTS jobs (
     last_seen      TEXT,
     notion_row_id  TEXT
 );
+CREATE TABLE IF NOT EXISTS companies (
+    slug        TEXT PRIMARY KEY,
+    name        TEXT,
+    verdict     TEXT,      -- "direct" | "consultancy" | "unknown"
+    reason      TEXT,
+    source      TEXT,      -- "auto" | "user" (user overrides always win)
+    updated_at  TEXT
+);
 """
 
 # Columns added after the first release. _migrate() adds any that an existing
@@ -36,16 +50,52 @@ CREATE TABLE IF NOT EXISTS jobs (
 _LATER_COLUMNS = {
     "publisher": "TEXT",
     "notion_row_id": "TEXT",
+    "tier": "INTEGER",
+    "description": "TEXT",
+    # verification (verify.py)
+    "ats": "TEXT",
+    "remote_verified": "TEXT",
+    "salary": "TEXT",
+    "employer_type": "TEXT",
+    "employer_reason": "TEXT",
+    "link_ok": "INTEGER",
+    "link_note": "TEXT",
+    # apply workflow (dashboard / tailor / apply)
+    "status_changed_at": "TEXT",
+    "applied_at": "TEXT",
+    "resume_path": "TEXT",
+    "tailor_state": "TEXT",     # "" | "running" | "done" | "error"
+    "tailor_note": "TEXT",
+    "notes": "TEXT",
 }
+
+STATUSES = ("new", "approved", "applied", "interview", "offer", "rejected", "skipped")
+
+# Fields the dashboard/tailor/apply code may change via update_fields().
+_EDITABLE = {
+    "status", "resume_path", "tailor_state", "tailor_note", "notes",
+    "description", "ats", "remote_verified", "salary", "employer_type",
+    "employer_reason", "link_ok", "link_note", "applied_at",
+}
+
+# Verification fields copied from a Job onto its row.
+_VERIFY_FIELDS = ("ats", "remote_verified", "salary", "employer_type",
+                  "employer_reason", "link_ok", "link_note")
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def company_slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (name or "").lower()).strip()
+
+
 class DB:
     def __init__(self, path: str):
-        self.conn = sqlite3.connect(path)
+        # check_same_thread=False: the dashboard opens one DB per request, but
+        # background tailoring threads also write; each uses its own DB object.
+        self.conn = sqlite3.connect(path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(_SCHEMA)
         self._migrate()
@@ -58,6 +108,8 @@ class DB:
             if col not in have:
                 self.conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {coltype}")
 
+    # ----- pipeline -----------------------------------------------------------
+
     def is_known(self, dedup_key: str) -> bool:
         cur = self.conn.execute("SELECT 1 FROM jobs WHERE dedup_key = ?", (dedup_key,))
         return cur.fetchone() is not None
@@ -68,8 +120,10 @@ class DB:
         now = _now()
         if self.is_known(row["dedup_key"]):
             self.conn.execute(
-                "UPDATE jobs SET last_seen=?, score=?, reason=?, flags=? WHERE dedup_key=?",
-                (now, row["score"], row["reason"], row["flags"], row["dedup_key"]),
+                "UPDATE jobs SET last_seen=?, score=?, reason=?, flags=?, tier=? "
+                "WHERE dedup_key=?",
+                (now, row["score"], row["reason"], row["flags"], row.get("tier"),
+                 row["dedup_key"]),
             )
             self.conn.commit()
             return False
@@ -77,12 +131,16 @@ class DB:
             """INSERT INTO jobs
                (dedup_key, source, title, company, url, location, workplace, comp,
                 posted_at, external_id, publisher, score, reason, flags, status,
-                first_seen, last_seen)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                first_seen, last_seen, status_changed_at, tier, description,
+                ats, remote_verified, salary, employer_type, employer_reason,
+                link_ok, link_note)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (row["dedup_key"], row["source"], row["title"], row["company"], row["url"],
              row["location"], row["workplace"], row["comp"], row["posted_at"],
              row["external_id"], row.get("publisher", ""), row["score"], row["reason"],
-             row["flags"], "new", now, now),
+             row["flags"], "new", now, now, now, row.get("tier"),
+             row.get("description", ""),
+             *(row.get(f) for f in _VERIFY_FIELDS)),
         )
         self.conn.commit()
         return True
@@ -97,9 +155,105 @@ class DB:
         params.append(limit)
         return list(self.conn.execute(q, params))
 
+    # ----- dashboard ----------------------------------------------------------
+
+    def get(self, dedup_key: str) -> Optional[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM jobs WHERE dedup_key = ?", (dedup_key,)).fetchone()
+
+    def find(self, key_prefix: str) -> Optional[sqlite3.Row]:
+        """Look a job up by a dedup_key prefix (as shown in the dashboard/CLI).
+        Returns None unless exactly one job matches."""
+        if not key_prefix or not re.fullmatch(r"[0-9a-f]{4,40}", key_prefix):
+            return None
+        rows = self.conn.execute(
+            "SELECT * FROM jobs WHERE dedup_key LIKE ? LIMIT 2",
+            (key_prefix + "%",)).fetchall()
+        return rows[0] if len(rows) == 1 else None
+
+    def list_jobs(self, status: Optional[str] = None, limit: int = 300) -> list[sqlite3.Row]:
+        """Jobs for the dashboard: Tier 1 first, then score, newest first."""
+        q = "SELECT * FROM jobs"
+        params: list = []
+        if status:
+            q += " WHERE status = ?"
+            params.append(status)
+        q += (" ORDER BY COALESCE(tier, 2) ASC, score DESC, first_seen DESC"
+              " LIMIT ?")
+        params.append(limit)
+        return list(self.conn.execute(q, params))
+
+    def counts(self) -> dict[str, int]:
+        out = {s: 0 for s in STATUSES}
+        for r in self.conn.execute("SELECT status, COUNT(*) AS n FROM jobs GROUP BY status"):
+            out[r["status"] or "new"] = r["n"]
+        return out
+
+    def applied_since(self, iso_cutoff: str) -> int:
+        r = self.conn.execute(
+            "SELECT COUNT(*) FROM jobs WHERE applied_at >= ?", (iso_cutoff,)).fetchone()
+        return int(r[0] or 0)
+
     def set_status(self, dedup_key: str, status: str) -> None:
-        self.conn.execute("UPDATE jobs SET status=? WHERE dedup_key=?", (status, dedup_key))
+        if status not in STATUSES:
+            raise ValueError(f"unknown status {status!r}")
+        now = _now()
+        if status == "applied":
+            self.conn.execute(
+                "UPDATE jobs SET status=?, status_changed_at=?, "
+                "applied_at=COALESCE(applied_at, ?) WHERE dedup_key=?",
+                (status, now, now, dedup_key))
+        else:
+            self.conn.execute(
+                "UPDATE jobs SET status=?, status_changed_at=? WHERE dedup_key=?",
+                (status, now, dedup_key))
         self.conn.commit()
+
+    def update_fields(self, dedup_key: str, **fields: Any) -> None:
+        bad = set(fields) - _EDITABLE
+        if bad:
+            raise ValueError(f"not editable: {sorted(bad)}")
+        if not fields:
+            return
+        cols = ", ".join(f"{k}=?" for k in fields)
+        self.conn.execute(f"UPDATE jobs SET {cols} WHERE dedup_key=?",
+                          (*fields.values(), dedup_key))
+        self.conn.commit()
+
+    # ----- company verdicts ---------------------------------------------------
+
+    def company_verdict(self, name: str) -> Optional[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM companies WHERE slug = ?", (company_slug(name),)).fetchone()
+
+    def set_company_verdict(self, name: str, verdict: str, reason: str,
+                            source: str = "auto") -> None:
+        """Record a verdict. An automatic verdict never replaces a user one."""
+        slug = company_slug(name)
+        if not slug:
+            return
+        existing = self.company_verdict(name)
+        if existing is not None and existing["source"] == "user" and source != "user":
+            return
+        self.conn.execute(
+            "INSERT INTO companies (slug, name, verdict, reason, source, updated_at) "
+            "VALUES (?,?,?,?,?,?) ON CONFLICT(slug) DO UPDATE SET "
+            "name=excluded.name, verdict=excluded.verdict, reason=excluded.reason, "
+            "source=excluded.source, updated_at=excluded.updated_at",
+            (slug, name, verdict, reason, source, _now()))
+        if source == "user":
+            # Keep existing jobs from this company consistent with the override.
+            self.conn.execute(
+                "UPDATE jobs SET employer_type=?, employer_reason=? "
+                "WHERE lower(company) = lower(?)", (verdict, reason, name))
+            if verdict == "consultancy":
+                self.conn.execute(
+                    "UPDATE jobs SET status='skipped', status_changed_at=? "
+                    "WHERE lower(company) = lower(?) AND status IN ('new','approved')",
+                    (_now(), name))
+        self.conn.commit()
+
+    # ----- notion -------------------------------------------------------------
 
     def set_notion_row_id(self, dedup_key: str, notion_row_id: str) -> None:
         self.conn.execute("UPDATE jobs SET notion_row_id=? WHERE dedup_key=?",
