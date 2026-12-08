@@ -1,0 +1,65 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Apply — SailPoint Engineer at Acme</title>
+<style>
+  body{font-family:sans-serif;max-width:700px;margin:20px auto}
+  .field{margin:10px 0} label{display:block;font-weight:600}
+  .listbox{border:1px solid #ccc;display:none} .listbox.open{display:block}
+</style></head>
+<body>
+<h1>SailPoint IAM Engineer</h1>
+<form id="app" onsubmit="window.__submitted = true; return false;">
+  <div class="field"><label for="first_name">First Name *</label><input id="first_name" required></div>
+  <div class="field"><label for="last_name">Last Name *</label><input id="last_name" required></div>
+  <div class="field"><label for="email">Email *</label><input id="email" type="email" required></div>
+  <div class="field"><label for="phone">Phone</label><input id="phone" type="tel"></div>
+  <div class="field"><input aria-label="LinkedIn Profile" id="li"></div>
+  <div class="field"><label for="company">Current Company</label><input id="company" value="Typed By Me"></div>
+
+  <div class="field"><label for="resume">Resume/CV *</label>
+    <input id="resume" type="file" style="display:none" required></div>
+  <div class="field"><label for="cover">Cover Letter</label>
+    <input id="cover" type="file" style="display:none"></div>
+
+  <div class="field"><label for="auth">Are you legally authorized to work in the United States? *</label>
+    <select id="auth" required><option>Select...</option><option>Yes</option><option>No</option></select></div>
+
+  <fieldset class="field"><legend>Will you now or in the future require visa sponsorship? *</legend>
+    <label><input type="radio" name="spons" value="y"> Yes</label>
+    <label><input type="radio" name="spons" value="n"> No</label>
+  </fieldset>
+
+  <div class="field"><label for="why">Why do you want to work at Acme? *</label>
+    <textarea id="why" required></textarea></div>
+
+  <div class="field"><label for="gender">Gender</label>
+    <select id="gender"><option>Select...</option><option>Male</option><option>Female</option>
+      <option>Decline To Self Identify</option></select></div>
+
+  <div class="field"><label id="hear-l">How did you hear about us? *</label>
+    <div class="select__control"><input id="hear" role="combobox" aria-autocomplete="list"
+         aria-labelledby="hear-l" aria-required="true"></div>
+    <div class="listbox" id="hear-list" role="listbox"></div></div>
+
+  <div class="field"><label><input type="checkbox" id="consent" required>
+    I consent to the privacy policy *</label></div>
+
+  <button type="submit" id="submit" onclick="window.__submitted = true">Submit Application</button>
+</form>
+
+<iframe id="embed" srcdoc="<label for='e2'>Email *</label><input id='e2' required><label for='q2'>Do you hold an active security clearance? *</label><input id='q2' required>"></iframe>
+
+<script>
+  // A minimal react-select-like combobox: typing shows matching options.
+  const opts = ['LinkedIn', 'Indeed', 'Company website', 'Referral'];
+  const inp = document.getElementById('hear'), list = document.getElementById('hear-list');
+  inp.addEventListener('input', () => {
+    list.innerHTML = '';
+    opts.filter(o => o.toLowerCase().startsWith(inp.value.toLowerCase())).forEach(o => {
+      const d = document.createElement('div'); d.setAttribute('role', 'option'); d.textContent = o;
+      d.onclick = () => { inp.value = o; list.classList.remove('open'); window.__hear = o; };
+      list.appendChild(d);
+    });
+    list.classList.toggle('open', list.children.length > 0);
+  });
+</script>
+</body></html>
