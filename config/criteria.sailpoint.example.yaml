@@ -1,0 +1,134 @@
+# JobPilot — SailPoint (IIQ + ISC) search settings, US remote.
+# setup_mac.sh copies this to config/criteria.yaml (git-ignored) if you don't
+# have one yet. Edit that copy, not this file.
+
+# Target role titles (strongest match signal).
+titles:
+  - SailPoint Engineer
+  - SailPoint Developer
+  - SailPoint IAM Engineer
+  - SailPoint IAM Developer
+  - SailPoint IdentityIQ Developer
+  - SailPoint IIQ Engineer
+  - SailPoint ISC Engineer
+  - SailPoint IdentityNow Engineer
+  - SailPoint Identity Security Cloud Engineer
+  - SailPoint Architect
+  - IAM Engineer
+  - IAM Developer
+  - Identity and Access Management Engineer
+  - Identity Governance Engineer
+  - IGA Engineer
+  - Identity Engineer
+  - Identity Security Engineer
+
+# Skills that should appear in a good match.
+keywords:
+  - sailpoint
+  - identityiq
+  - iiq
+  - identitynow
+  - identity security cloud
+  - beanshell
+  - java
+  - rbac
+  - sod
+  - joiner
+  - leaver
+  - jml
+  - certification
+  - access review
+  - provisioning
+  - workday
+  - active directory
+  - entra
+  - azure ad
+  - ldap
+  - okta
+  - saml
+  - rest api
+  - servicenow
+  - sox
+  - identity governance
+  - connectors
+  - transforms
+
+# Any of these in a posting drops it.
+dealbreaker_keywords:
+  - frontend engineer
+  - react developer
+  - mobile only
+  - cryptocurrency
+  - blockchain
+  - sales engineer
+  - on-site only
+
+exclude_companies: []
+
+# Staffing / consulting firms (dropped).
+consulting_firm_keywords:
+  - siri info
+  - danta
+  - knowledge management
+  - concept plus
+  - capgemini
+  - teksystems
+  - cognizant
+  - infosys
+  - accenture
+  - deloitte
+  - wipro
+  - tcs
+  - hcl
+  - randstad
+  - robert half
+  - apex group
+  - insight global
+  - staffmark
+  - genesis10
+  - experis
+  - kforce
+  - innovatus
+  - apex systems
+  - kpmg
+
+remote_only: true
+allow_hybrid: false
+us_only: true
+min_score: 55
+
+# SailPoint-only, verified, LinkedIn/Indeed/ZipRecruiter first.
+require_sailpoint: true
+verify_postings: true
+drop_consultancies: true
+tier1_publishers:
+  - linkedin
+  - indeed
+  - ziprecruiter
+
+adzuna_queries:
+  - sailpoint iiq developer
+  - sailpoint identityiq engineer
+  - sailpoint isc engineer
+  - sailpoint identitynow
+  - sailpoint identity security cloud
+  - sailpoint iam engineer
+  - sailpoint developer
+
+remotive_queries:
+  - sailpoint
+  - sailpoint iiq
+  - sailpoint isc
+  - identity governance
+  - iam engineer
+  - identity engineer
+
+# JSearch (LinkedIn/Indeed/ZipRecruiter). Free tier is 200 requests/month:
+# 3 queries x 3 runs/day x ~21 weekdays = ~189. Adding a query goes over.
+jsearch_queries:
+  - sailpoint iiq developer
+  - sailpoint isc engineer
+  - sailpoint iam engineer
+
+llm:
+  enabled: false

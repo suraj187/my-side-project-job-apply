@@ -16,4 +16,5 @@ __pycache__/
 venv/
 
 run_jobpilot.sh
+run_jobpilot_weekly.sh
 *.bak

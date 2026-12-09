@@ -18,27 +18,26 @@ A personal, **US-remote-first SailPoint job finder and apply assistant**.
 
 See [`DESIGN.md`](DESIGN.md) for the full architecture and cost breakdown.
 
-## Apply workflow setup (once, on your Mac)
+## Setup on a Mac
+
+Needs Homebrew, Python 3.12+, and the GitHub CLI. Then:
 
 ```bash
-cd ~/my-side-project-job-apply
-git pull
-venv/bin/pip install -r requirements.txt
-venv/bin/python -m playwright install chromium     # browser for PDF + apply
-
-mkdir -p profile
-cp config/answers.example.yaml profile/answers.yaml  # then edit it
-# Your base resume as Markdown/plain text (from Word: macOS textutil does it):
-textutil -convert txt -output profile/resume.md ~/path/to/your-resume.docx
-cp ~/path/to/your-resume.pdf profile/resume.pdf      # uploaded when not tailored
-
-# Claude Code must be signed in with your Pro plan (not an API key):
-claude          # then type /login, choose your Claude subscription, then /exit
-grep -n ANTHROPIC_API_KEY ~/.jobpilot.env ~/.zshrc   # should print nothing
-
-# Check jobs you already have (fills in employer/remote/salary):
-venv/bin/python -m jobpilot.cli --db ~/.jobpilot.db verify
+cd ~ && gh repo clone suraj187/my-side-project-job-apply
+cd ~/my-side-project-job-apply && git checkout claude/sweet-bohr-hp31cm
+bash scripts/setup_mac.sh
 ```
+
+`scripts/setup_mac.sh` is safe to re-run and never overwrites your files. It
+builds the Python environment, downloads Chromium, creates
+`config/criteria.yaml` (SailPoint settings), `profile/answers.yaml` and
+`~/.jobpilot.env` (keys, chmod 600), and installs three launchd jobs: the
+Mon–Fri 9am/2pm/9pm search, the Sunday digest, and the always-on dashboard.
+
+Then fill in `~/.jobpilot.env` and `profile/answers.yaml`, add
+`profile/resume.md` (from Word: `textutil -convert txt -output profile/resume.md
+your.docx`) and `profile/resume.pdf`, and sign Claude Code in to your Pro plan
+(`claude`, then `/login`).
 
 `profile/` is git-ignored: your resume and answers never get committed.
 
