@@ -441,7 +441,8 @@ class AssistSession:
         kw: dict[str, Any] = {"headless": self.headless, "viewport": None}
         if self.executable_path:
             kw["executable_path"] = self.executable_path
-        channel = os.environ.get("JOBPILOT_BROWSER_CHANNEL")   # e.g. "chrome"
+        from .profiles import browser_channel
+        channel = browser_channel()              # "chrome" when installed
         if channel and not self.executable_path:
             kw["channel"] = channel
         self._ctx = self._pw.chromium.launch_persistent_context(str(self.user_data_dir), **kw)

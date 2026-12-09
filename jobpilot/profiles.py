@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -40,8 +41,20 @@ class Person:
 
     @property
     def browser_dir(self) -> Path:
-        base = Path(os.environ.get("JOBPILOT_BROWSER_DIR", "~/.jobpilot/browser")).expanduser()
+        default = "~/.jobpilot/chrome" if browser_channel() == "chrome" else "~/.jobpilot/browser"
+        base = Path(os.environ.get("JOBPILOT_BROWSER_DIR", default)).expanduser()
         return base if self.slug == MAIN else base.with_name(f"{base.name}-{self.slug}")
+
+
+def browser_channel() -> Optional[str]:
+    """Which browser Apply opens: Google Chrome when it's installed on this Mac
+    (JOBPILOT_BROWSER_CHANNEL=chromium to use Playwright's Chromium instead)."""
+    env = os.environ.get("JOBPILOT_BROWSER_CHANNEL", "").strip().lower()
+    if env:
+        return None if env == "chromium" else env
+    if sys.platform == "darwin" and Path("/Applications/Google Chrome.app").exists():
+        return "chrome"
+    return None
 
 
 def profile_root() -> Path:
