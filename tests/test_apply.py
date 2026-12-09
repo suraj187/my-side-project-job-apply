@@ -44,15 +44,27 @@ def test_pick_option():
     assert A.pick_option(["LinkedIn", "Indeed"], "linkedin") == 0
 
 
-def test_resume_for_prefers_tailored(tmp_path):
-    tailored = tmp_path / "t.pdf"
+def test_resume_for_prefers_tailored_and_never_crosses_people(tmp_path, monkeypatch):
+    from jobpilot import profiles as P
+
+    monkeypatch.setenv("JOBPILOT_PROFILE_DIR", str(tmp_path))
+    (tmp_path / "answers.yaml").write_text("first_name: Suraj\n")
+    (tmp_path / "resume.pdf").write_bytes(b"%PDF suraj")
+    m = P.add_person("Mamata")
+    (m.dir / "resume.pdf").write_bytes(b"%PDF mamata")
+    main = P.get_person("main")
+    tailored = tmp_path / "tailored" / "k" / "resume.pdf"
+    tailored.parent.mkdir(parents=True)
     tailored.write_bytes(b"%PDF")
-    base = tmp_path / "b.pdf"
-    base.write_bytes(b"%PDF")
-    row = {"resume_path": str(tailored)}
-    assert A.resume_for(row, {"resume_pdf": str(base)}) == tailored
-    assert A.resume_for({"resume_path": str(tmp_path / "t.md")}, {"resume_pdf": str(base)}) == base
-    assert A.resume_for({"resume_path": None}, {}) is None
+
+    assert A.resume_for({"resume_path": str(tailored)}, {}, main) == tailored
+    assert A.resume_for(None, {}, main) == tmp_path / "resume.pdf"
+    assert A.resume_for(None, {}, m) == m.dir / "resume.pdf"
+    # A copied template pointing at profile/resume.pdf must NOT give her his resume.
+    assert A.resume_for(None, {"resume_pdf": "profile/resume.pdf"}, m) == m.dir / "resume.pdf"
+    assert A.resume_for({"resume_path": str(tailored)}, {}, m) == m.dir / "resume.pdf"
+    (m.dir / "resume.pdf").unlink()
+    assert A.resume_for(None, {"resume_pdf": str(tmp_path / "resume.pdf")}, m) is None
 
 
 @pytest.mark.skipif(not CHROMIUM, reason="set JOBPILOT_CHROMIUM to run browser tests")
@@ -60,10 +72,12 @@ def test_browser_fills_form_and_never_submits(tmp_path):
     resume = tmp_path / "resume.pdf"
     resume.write_bytes(b"%PDF-1.4 test")
     s = A.AssistSession(FIXTURE.as_uri(), PROFILE, resume, headless=True,
-                        user_data_dir=tmp_path / "browser", executable_path=CHROMIUM)
+                        user_data_dir=tmp_path / "browser", executable_path=CHROMIUM,
+                        who="Jane")
     s.start()
     try:
         page = s._ctx.pages[0]
+        assert "Applying as Jane" in page.locator("#jobpilot-toolbar #who").inner_text()
         page.locator("#jobpilot-toolbar #fill").click()   # the user clicks Fill
         for _ in range(20):
             s.step(100)
@@ -113,20 +127,24 @@ def test_refuses_to_fill_on_linkedin(tmp_path):
         b.close()
 
 
-def test_assisted_apply_marks_applied(tmp_path, monkeypatch):
+def test_assisted_apply_marks_only_that_person(tmp_path, monkeypatch):
+    from jobpilot import profiles as P
     from jobpilot.db import DB
     from jobpilot.models import Job
 
     monkeypatch.setenv("JOBPILOT_PROFILE_DIR", str(tmp_path))
-    (tmp_path / "answers.yaml").write_text("first_name: Jane\n")
+    (tmp_path / "answers.yaml").write_text("first_name: Suraj\n")
+    P.add_person("Mamata")
     dbp = str(tmp_path / "t.db")
     db = DB(dbp)
     j = Job(source="x", title="SailPoint Engineer", company="Acme", url="https://u")
     db.upsert(j)
     db.close()
+    seen = {}
 
     class FakeSession:
-        def __init__(self, *a, **k):
+        def __init__(self, url, profile, resume, **kw):
+            seen.update(kw, first=profile.get("first_name"))
             self.outcome = None
         def start(self):
             pass
@@ -137,7 +155,11 @@ def test_assisted_apply_marks_applied(tmp_path, monkeypatch):
             pass
 
     monkeypatch.setattr(A, "AssistSession", FakeSession)
-    assert A.assisted_apply(dbp, j.dedup_key) == "submitted"
-    row = DB(dbp).get(j.dedup_key)
-    assert row["status"] == "applied" and row["applied_at"]
-    assert "assisted apply" in row["notes"]
+    assert A.assisted_apply(dbp, j.dedup_key, "mamata") == "submitted"
+    assert seen["who"] == "Mamata" and seen["first"] == "Mamata"
+    assert seen["user_data_dir"].name.endswith("-mamata")
+    db = DB(dbp)
+    assert db.app(j.dedup_key, "mamata")["status"] == "applied"
+    assert db.app(j.dedup_key, "mamata")["applied_at"]
+    assert db.app(j.dedup_key, "main") is None          # Suraj untouched
+    assert "Mamata applied" in db.get(j.dedup_key)["notes"]

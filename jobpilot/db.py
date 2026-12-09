@@ -35,6 +35,17 @@ CREATE TABLE IF NOT EXISTS jobs (
     last_seen      TEXT,
     notion_row_id  TEXT
 );
+CREATE TABLE IF NOT EXISTS applications (
+    dedup_key          TEXT,
+    person             TEXT,      -- profiles.Person.slug ("main", "mamata")
+    status             TEXT DEFAULT '',   -- "" | applied | interview | offer | rejected
+    status_changed_at  TEXT,
+    applied_at         TEXT,
+    resume_path        TEXT,
+    tailor_state       TEXT DEFAULT '',   -- "" | running | done | error
+    tailor_note        TEXT,
+    PRIMARY KEY (dedup_key, person)
+);
 CREATE TABLE IF NOT EXISTS companies (
     slug        TEXT PRIMARY KEY,
     name        TEXT,
@@ -70,6 +81,10 @@ _LATER_COLUMNS = {
 }
 
 STATUSES = ("new", "approved", "applied", "interview", "offer", "rejected", "skipped")
+# Job-level triage (shared): new -> approved | skipped.
+# Per-person progress lives in the applications table:
+APP_STATUSES = ("", "applied", "interview", "offer", "rejected")
+_APP_EDITABLE = {"resume_path", "tailor_state", "tailor_note"}
 
 # Fields the dashboard/tailor/apply code may change via update_fields().
 _EDITABLE = {
@@ -219,6 +234,87 @@ class DB:
         self.conn.execute(f"UPDATE jobs SET {cols} WHERE dedup_key=?",
                           (*fields.values(), dedup_key))
         self.conn.commit()
+
+    # ----- per-person applications -------------------------------------------
+
+    def app(self, dedup_key: str, person: str) -> Optional[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM applications WHERE dedup_key=? AND person=?",
+            (dedup_key, person)).fetchone()
+
+    def apps(self, dedup_key: str) -> dict[str, sqlite3.Row]:
+        rows = self.conn.execute(
+            "SELECT * FROM applications WHERE dedup_key=?", (dedup_key,)).fetchall()
+        return {r["person"]: r for r in rows}
+
+    def _ensure_app(self, dedup_key: str, person: str) -> None:
+        self.conn.execute(
+            "INSERT OR IGNORE INTO applications (dedup_key, person) VALUES (?, ?)",
+            (dedup_key, person))
+
+    def update_app(self, dedup_key: str, person: str, **fields: Any) -> None:
+        bad = set(fields) - _APP_EDITABLE
+        if bad:
+            raise ValueError(f"not editable: {sorted(bad)}")
+        self._ensure_app(dedup_key, person)
+        if fields:
+            cols = ", ".join(f"{k}=?" for k in fields)
+            self.conn.execute(
+                f"UPDATE applications SET {cols} WHERE dedup_key=? AND person=?",
+                (*fields.values(), dedup_key, person))
+        self.conn.commit()
+
+    def set_app_status(self, dedup_key: str, person: str, status: str) -> None:
+        if status not in APP_STATUSES:
+            raise ValueError(f"unknown application status {status!r}")
+        now = _now()
+        self._ensure_app(dedup_key, person)
+        self.conn.execute(
+            "UPDATE applications SET status=?, status_changed_at=?, applied_at="
+            "CASE WHEN ?='applied' THEN COALESCE(applied_at, ?) ELSE applied_at END "
+            "WHERE dedup_key=? AND person=?",
+            (status, now, status, now, dedup_key, person))
+        self.conn.commit()
+
+    def reset_running_tailors(self) -> None:
+        msg = "interrupted — click Tailor again"
+        self.conn.execute("UPDATE applications SET tailor_state='error', tailor_note=? "
+                          "WHERE tailor_state='running'", (msg,))
+        self.conn.execute("UPDATE jobs SET tailor_state='error', tailor_note=? "
+                          "WHERE tailor_state='running'", (msg,))
+        self.conn.commit()
+
+    def jobs_for_tab(self, tab: str, n_people: int, limit: int = 300) -> list[sqlite3.Row]:
+        """Rows for a dashboard tab.
+
+        new / skipped -> the job's shared triage status.
+        approved      -> approved and someone still hasn't applied.
+        applied / interview / offer / rejected -> anyone's application is there.
+        """
+        order = " ORDER BY COALESCE(j.tier, 2) ASC, j.score DESC, j.first_seen DESC LIMIT ?"
+        if tab in ("new", "skipped"):
+            q, params = "SELECT j.* FROM jobs j WHERE j.status = ?", [tab]
+        elif tab == "approved":
+            q = ("SELECT j.* FROM jobs j WHERE j.status = 'approved' AND "
+                 "(SELECT COUNT(*) FROM applications a WHERE a.dedup_key = j.dedup_key "
+                 " AND a.status != '') < ?")
+            params = [max(1, n_people)]
+        elif tab in ("applied", "interview", "offer", "rejected"):
+            q = ("SELECT j.* FROM jobs j WHERE j.status = ? OR EXISTS (SELECT 1 FROM "
+                 "applications a WHERE a.dedup_key = j.dedup_key AND a.status = ?)")
+            params = [tab, tab]
+        else:
+            raise ValueError(f"unknown tab {tab!r}")
+        return list(self.conn.execute(q + order, (*params, limit)))
+
+    def tab_counts(self, n_people: int) -> dict[str, int]:
+        return {t: len(self.jobs_for_tab(t, n_people, limit=100000)) for t in STATUSES}
+
+    def applied_since_by_person(self, iso_cutoff: str) -> dict[str, int]:
+        rows = self.conn.execute(
+            "SELECT person, COUNT(*) AS n FROM applications WHERE applied_at >= ? "
+            "GROUP BY person", (iso_cutoff,)).fetchall()
+        return {r["person"]: r["n"] for r in rows}
 
     # ----- company verdicts ---------------------------------------------------
 

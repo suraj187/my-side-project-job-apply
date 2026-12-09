@@ -5,8 +5,10 @@
   python -m jobpilot.cli list --status new    # show stored matches (with ids)
   python -m jobpilot.cli dashboard            # apply queue at http://127.0.0.1:8765
   python -m jobpilot.cli verify               # verify stored jobs not yet checked
-  python -m jobpilot.cli tailor <id>          # tailor resume (Claude Code, Pro plan)
-  python -m jobpilot.cli apply <id>           # browser fills the form; you submit
+  python -m jobpilot.cli tailor <id> [--as mamata]  # tailor resume (Claude Code, Pro)
+  python -m jobpilot.cli apply <id> [--as mamata]   # browser fills; you submit
+  python -m jobpilot.cli add-person Mamata    # another person applying from this Mac
+  python -m jobpilot.cli people               # list profiles
 
 <id> is the first 8+ characters of a job's id, as shown by `list` / the dashboard.
 Set JOBPILOT_DB=~/.jobpilot.db once instead of passing --db every time.
@@ -72,9 +74,11 @@ def _cmd_tailor(args) -> None:
         row = _resolve(db, args.id)
     finally:
         db.close()
-    print(f"Tailoring for: {row['title']} — {row['company']} (Claude Code, Pro plan)…")
+    who = _who(args)
+    print(f"Tailoring {who.name}'s resume for: {row['title']} — {row['company']} "
+          "(Claude Code, Pro plan)…")
     try:
-        res = tailor_job_in_db(args.db, row["dedup_key"])
+        res = tailor_job_in_db(args.db, row["dedup_key"], who)
     except TailorError as exc:
         sys.exit(f"Tailoring failed: {exc}")
     print(f"Saved: {res.resume_path}")
@@ -92,12 +96,43 @@ def _cmd_apply(args) -> None:
         row = _resolve(db, args.id)
     finally:
         db.close()
-    print(f"Opening: {row['title']} — {row['company']}\n"
+    who = _who(args)
+    print(f"Opening as {who.name}: {row['title']} — {row['company']}\n"
           "Click Fill on each form page, review everything, Submit yourself, then "
           "click “I submitted it”.")
-    outcome = assisted_apply(args.db, row["dedup_key"])
+    outcome = assisted_apply(args.db, row["dedup_key"], who)
     print({"submitted": "Marked as applied.", "skip": "Left as is.",
            "closed": "Window closed; left as is."}.get(outcome, outcome))
+
+
+def _who(args):
+    from .profiles import get_person
+    try:
+        return get_person(getattr(args, "as_person", None))
+    except ValueError as exc:
+        sys.exit(str(exc))
+
+
+def _cmd_add_person(args) -> None:
+    from .profiles import add_person
+    try:
+        p = add_person(args.name)
+    except ValueError as exc:
+        sys.exit(str(exc))
+    print(f"Added {p.name}. Next:\n"
+          f"  open -e {p.answers_path}\n"
+          f"  textutil -convert txt -output {p.dir / 'resume.md'} <their resume.docx>\n"
+          f"  cp <their resume.pdf> {p.dir / 'resume.pdf'}")
+
+
+def _cmd_people(args) -> None:
+    from .profiles import list_people
+    people = list_people()
+    if not people:
+        print("No profiles yet.")
+    for p in people:
+        files = [f for f in ("answers.yaml", "resume.md", "resume.pdf") if (p.dir / f).exists()]
+        print(f"{p.name:12} (--as {p.slug:8}) {p.dir}  has: {', '.join(files)}")
 
 
 def _cmd_verify(args) -> None:
@@ -228,11 +263,20 @@ def main(argv=None) -> None:
 
     pt = sub.add_parser("tailor", help="tailor your resume for one job (Claude Pro)")
     pt.add_argument("id")
+    pt.add_argument("--as", dest="as_person", help="whose resume (default: first profile)")
     pt.set_defaults(func=_cmd_tailor)
 
     pa = sub.add_parser("apply", help="open the job; browser fills, you submit")
     pa.add_argument("id")
+    pa.add_argument("--as", dest="as_person", help="who is applying (default: first profile)")
     pa.set_defaults(func=_cmd_apply)
+
+    pp = sub.add_parser("add-person", help="add someone else who applies from this Mac")
+    pp.add_argument("name")
+    pp.set_defaults(func=_cmd_add_person)
+
+    pl2 = sub.add_parser("people", help="list profiles")
+    pl2.set_defaults(func=_cmd_people)
 
     args = p.parse_args(argv)
     args.db = os.path.expanduser(args.db)

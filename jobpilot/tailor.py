@@ -78,7 +78,9 @@ class TailorResult:
 # ----- paths ------------------------------------------------------------------
 
 def profile_dir() -> Path:
-    return Path(os.environ.get("JOBPILOT_PROFILE_DIR", _REPO_ROOT / "profile")).expanduser()
+    """The profile root (the main person's folder; others are subfolders)."""
+    from .profiles import profile_root
+    return profile_root()
 
 
 def base_resume_path(pdir: Optional[Path] = None) -> Path:
@@ -320,16 +322,23 @@ def tailor(dedup_key: str, title: str, company: str, description: str,
                         changes=changes, new_words=fresh, job_words=from_job)
 
 
-def tailor_job_in_db(db_path: str, dedup_key: str, runner=run_claude) -> TailorResult:
-    """Tailor a stored job and record the outcome on its row."""
+def tailor_job_in_db(db_path: str, dedup_key: str, person=None,
+                      runner=run_claude) -> TailorResult:
+    """Tailor a stored job for one person (their base resume, their folder)
+    and record the outcome on their application row."""
     from .db import DB
+    from .profiles import Person, get_person
 
+    try:
+        who = person if isinstance(person, Person) else get_person(person)
+    except ValueError as exc:
+        raise TailorError(str(exc))
     db = DB(db_path)
     try:
         row = db.get(dedup_key)
         if row is None:
             raise TailorError("job not found")
-        db.update_fields(dedup_key, tailor_state="running", tailor_note="")
+        db.update_app(dedup_key, who.slug, tailor_state="running", tailor_note="")
         description = row["description"] or ""
         if len(description.strip()) < 200:
             description = _fetch_description(row["url"]) or description
@@ -337,14 +346,15 @@ def tailor_job_in_db(db_path: str, dedup_key: str, runner=run_claude) -> TailorR
                 db.update_fields(dedup_key, description=description[:15000])
         try:
             res = tailor(dedup_key, row["title"] or "", row["company"] or "",
-                         description, runner=runner)
+                         description, pdir=who.dir, runner=runner)
         except Exception as exc:
-            db.update_fields(dedup_key, tailor_state="error", tailor_note=str(exc)[:500])
+            db.update_app(dedup_key, who.slug, tailor_state="error",
+                          tailor_note=str(exc)[:500])
             raise
         note = ("Check: " + ", ".join(res.job_words[:15])) if res.job_words else \
             "No new job-ad terms added."
-        db.update_fields(dedup_key, tailor_state="done", tailor_note=note,
-                         resume_path=str(res.resume_path))
+        db.update_app(dedup_key, who.slug, tailor_state="done", tailor_note=note,
+                      resume_path=str(res.resume_path))
         return res
     finally:
         db.close()

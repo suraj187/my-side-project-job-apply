@@ -1,6 +1,7 @@
-# Copy to profile/answers.yaml and fill in. profile/ is git-ignored, so your
-# details never get committed. The assisted-apply browser uses ONLY these
-# answers; anything it can't answer is outlined red for you to fill by hand.
+# Your application answers. setup_mac.sh copies this to profile/answers.yaml;
+# `jobpilot add-person Mamata` copies it to profile/mamata/answers.yaml.
+# profile/ is git-ignored, so these never get committed. The assisted-apply
+# browser uses ONLY these answers; anything else is outlined red for you.
 
 first_name: Jane
 last_name: Doe
@@ -31,8 +32,8 @@ salary_expectation: "150000"
 start_date: "2 weeks after offer"
 how_did_you_hear: "LinkedIn"
 
-# Base resume PDF, uploaded when a job has no tailored PDF yet.
-resume_pdf: profile/resume.pdf
+# Your base resume is resume.pdf in this same folder; it's uploaded when a job
+# has no tailored PDF yet. Files from another person's folder are never used.
 
 # Voluntary EEO questions. Default is to decline; change only if you want to.
 eeo:

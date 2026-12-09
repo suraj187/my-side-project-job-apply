@@ -95,12 +95,16 @@ def test_tailor_refuses_without_resume_or_description(tmp_path):
         T.tailor("k" * 12, "t", "c", "short", pdir=tmp_path, runner=lambda p: MODEL_OUT)
 
 
-def test_tailor_job_in_db_records_state(tmp_path, monkeypatch):
+def test_tailor_job_in_db_per_person(tmp_path, monkeypatch):
+    from jobpilot import profiles as P
     from jobpilot.db import DB
     from jobpilot.models import Job
 
     monkeypatch.setenv("JOBPILOT_PROFILE_DIR", str(tmp_path))
+    (tmp_path / "answers.yaml").write_text("first_name: Suraj\n")
     (tmp_path / "resume.md").write_text(BASE)
+    m = P.add_person("Mamata")
+    (m.dir / "resume.md").write_text(BASE.replace("Jane Doe", "Mamata S"))
     monkeypatch.setattr(T, "render_pdf", lambda html, out: False)
     dbp = str(tmp_path / "t.db")
     db = DB(dbp)
@@ -108,14 +112,21 @@ def test_tailor_job_in_db_records_state(tmp_path, monkeypatch):
             description=JOB)
     db.upsert(j)
     db.close()
-    T.tailor_job_in_db(dbp, j.dedup_key, runner=lambda p: MODEL_OUT)
-    row = DB(dbp).get(j.dedup_key)
-    assert row["tailor_state"] == "done" and row["resume_path"].endswith("resume.md")
-    assert "terraform" in row["tailor_note"]
+
+    prompts = []
+    T.tailor_job_in_db(dbp, j.dedup_key, "mamata",
+                       runner=lambda p: prompts.append(p) or MODEL_OUT)
+    assert "Mamata S" in prompts[0] and "Jane Doe" not in prompts[0]   # her resume
+    a = DB(dbp).app(j.dedup_key, "mamata")
+    assert a["tailor_state"] == "done" and "terraform" in a["tailor_note"]
+    assert a["resume_path"].startswith(str(m.dir / "tailored"))
+    assert DB(dbp).app(j.dedup_key, "main") is None
 
     with pytest.raises(T.TailorError):
-        T.tailor_job_in_db(dbp, j.dedup_key, runner=lambda p: "nope")
-    assert DB(dbp).get(j.dedup_key)["tailor_state"] == "error"
+        T.tailor_job_in_db(dbp, j.dedup_key, "main", runner=lambda p: "nope")
+    assert DB(dbp).app(j.dedup_key, "main")["tailor_state"] == "error"
+    with pytest.raises(T.TailorError, match="No profile called"):
+        T.tailor_job_in_db(dbp, j.dedup_key, "nobody", runner=lambda p: MODEL_OUT)
 
 
 @pytest.mark.skipif(not os.environ.get("JOBPILOT_CHROMIUM"),

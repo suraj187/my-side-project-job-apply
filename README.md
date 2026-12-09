@@ -63,6 +63,22 @@ Command-line equivalents: `list` (shows ids), `tailor <id>`, `apply <id>`.
 Set `export JOBPILOT_DB=~/.jobpilot.db` to skip `--db`. To keep the dashboard
 always running, see `docs/com.jobpilot.dashboard.plist.example`.
 
+### Two people on one Mac
+
+```bash
+venv/bin/python -m jobpilot.cli add-person Mamata      # creates profile/mamata/
+open -e profile/mamata/answers.yaml                    # her answers
+textutil -convert txt -output profile/mamata/resume.md ~/path/to/her.docx
+cp ~/path/to/her.pdf profile/mamata/resume.pdf
+```
+
+The job list and Approve/Skip are shared. Each approved job then has a line per
+person (Tailor, **Apply as Suraj ↗** / **Apply as Mamata ↗**, Mark applied),
+and each person's applied/interview/offer status is tracked separately. The
+browser keeps separate sign-ins per person, its toolbar says "Applying as …",
+and a person's resume is only ever taken from their own folder. On the command
+line, add `--as mamata` to `tailor` / `apply`.
+
 ### What it won't do (on purpose)
 
 - Click Submit, tick consent boxes, or overwrite something you typed.

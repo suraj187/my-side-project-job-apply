@@ -22,6 +22,7 @@ Guarantees:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -81,8 +82,9 @@ _SKIP_LABEL = re.compile(r"phone (type|extension)|country code|extension|captcha
 # ----- profile ----------------------------------------------------------------
 
 def answers_path() -> Path:
-    pdir = Path(os.environ.get("JOBPILOT_PROFILE_DIR", _REPO_ROOT / "profile")).expanduser()
-    return pdir / "answers.yaml"
+    """The main person's answers file (others: profiles.Person.answers_path)."""
+    from .profiles import profile_root
+    return profile_root() / "answers.yaml"
 
 
 def load_answers(path: Optional[Path] = None) -> dict[str, Any]:
@@ -158,17 +160,23 @@ def pick_option(options: list[str], answer: str) -> Optional[int]:
     return None
 
 
-def resume_for(row, profile: dict) -> Optional[Path]:
-    """The tailored PDF for this job if there is one, else your base PDF."""
-    cands = []
-    if row is not None and row["resume_path"]:
-        cands.append(Path(row["resume_path"]))
+def resume_for(app_row, profile: dict, person) -> Optional[Path]:
+    """This person's tailored PDF for the job if there is one, else their base
+    resume.pdf. Only files inside this person's own folder are ever returned,
+    so one person's resume can't be uploaded for another."""
+    from .profiles import owns
+
+    cands: list[Path] = []
+    if app_row is not None and app_row["resume_path"]:
+        cands.append(Path(app_row["resume_path"]))
     base = profile.get("resume_pdf")
     if base:
         p = Path(str(base)).expanduser()
-        cands.append(p if p.is_absolute() else _REPO_ROOT / p)
+        cands += [p] if p.is_absolute() else [person.dir / p, _REPO_ROOT / p]
+    cands.append(person.dir / "resume.pdf")
     for c in cands:
-        if c.suffix.lower() in (".pdf", ".docx", ".doc") and c.exists():
+        if (c.suffix.lower() in (".pdf", ".docx", ".doc") and c.exists()
+                and owns(person, c)):
             return c
     return None
 
@@ -284,10 +292,12 @@ _TOOLBAR_JS = r"""
         #fill{background:#1f883d;color:#fff;border-color:#1f883d}
         #msg{margin-top:8px;color:#57606a;white-space:pre-wrap;max-height:160px;overflow:auto}
       </style>
-      <div class="box"><div class="t">JobPilot — you click Submit</div>
+      <div class="box"><div class="t" id="who">JobPilot — you click Submit</div>
         <div class="row"><button id="fill">Fill this page</button>
           <button id="done">I submitted it</button><button id="skip">Not applying</button></div>
         <div id="msg">Review the posting, open the application form, then click Fill.</div></div>`;
+    if (window.__jpWho) root.getElementById('who').textContent =
+      'Applying as ' + window.__jpWho + ' — you click Submit';
     const send = a => window.jobpilotAction && window.jobpilotAction(a);
     root.getElementById('fill').onclick = () => { root.getElementById('msg').textContent = 'Filling…'; send('fill'); };
     root.getElementById('done').onclick = () => send('submitted');
@@ -413,8 +423,9 @@ class AssistSession:
 
     def __init__(self, url: str, profile: dict, resume: Optional[Path], *,
                  user_data_dir: Optional[Path] = None, headless: bool = False,
-                 executable_path: Optional[str] = None, ats: str = ""):
+                 executable_path: Optional[str] = None, ats: str = "", who: str = ""):
         self.url, self.profile, self.resume, self.ats = url, profile, resume, ats
+        self.who = who
         self.user_data_dir = user_data_dir or Path(
             os.environ.get("JOBPILOT_BROWSER_DIR", "~/.jobpilot/browser")).expanduser()
         self.headless = headless
@@ -436,6 +447,8 @@ class AssistSession:
         self._ctx = self._pw.chromium.launch_persistent_context(str(self.user_data_dir), **kw)
         self._ctx.expose_binding(
             "jobpilotAction", lambda source, action: self.actions.append((action, source)))
+        if self.who:
+            self._ctx.add_init_script(f"window.__jpWho = {json.dumps(self.who)};")
         self._ctx.add_init_script(_TOOLBAR_JS)
         page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
         page.goto(self.url, wait_until="domcontentloaded")
@@ -486,22 +499,25 @@ class AssistSession:
                 pass
 
 
-def assisted_apply(db_path: str, dedup_key: str) -> str:
-    """Open the job in a browser and wait for the user. Returns the outcome."""
+def assisted_apply(db_path: str, dedup_key: str, person=None) -> str:
+    """Open the job in a browser as one person and wait. Returns the outcome."""
     from .db import DB
+    from .profiles import Person, get_person
 
+    who = person if isinstance(person, Person) else get_person(person)
+    profile = load_answers(who.answers_path)
     db = DB(db_path)
     try:
         row = db.get(dedup_key)
         if row is None:
             raise ValueError("job not found")
-        profile = load_answers()
-        resume = resume_for(row, profile)
+        resume = resume_for(db.app(dedup_key, who.slug), profile, who)
         url, ats = row["url"], row["ats"] or ""
     finally:
         db.close()
 
-    sess = AssistSession(url, profile, resume, ats=ats)
+    sess = AssistSession(url, profile, resume, ats=ats, who=who.name,
+                         user_data_dir=who.browser_dir)
     try:
         sess.start()
         while sess.step():
@@ -512,11 +528,11 @@ def assisted_apply(db_path: str, dedup_key: str) -> str:
     if sess.outcome == "submitted":
         db = DB(db_path)
         try:
-            db.set_status(dedup_key, "applied")
+            db.set_app_status(dedup_key, who.slug, "applied")
             row = db.get(dedup_key)
             used = resume.name if resume else "no resume uploaded"
             note = (row["notes"] + "\n" if row and row["notes"] else "") + \
-                f"Applied with assisted apply ({used})."
+                f"{who.name} applied with assisted apply ({used})."
             db.update_fields(dedup_key, notes=note)
         finally:
             db.close()
