@@ -2,7 +2,14 @@
 
   python -m jobpilot.cli run --dry-run       # offline smoke test
   python -m jobpilot.cli run                  # real fetch (needs config)
-  python -m jobpilot.cli list --status new    # show stored matches
+  python -m jobpilot.cli list --status new    # show stored matches (with ids)
+  python -m jobpilot.cli dashboard            # apply queue at http://127.0.0.1:8765
+  python -m jobpilot.cli verify               # verify stored jobs not yet checked
+  python -m jobpilot.cli tailor <id>          # tailor resume (Claude Code, Pro plan)
+  python -m jobpilot.cli apply <id>           # browser fills the form; you submit
+
+<id> is the first 8+ characters of a job's id, as shown by `list` / the dashboard.
+Set JOBPILOT_DB=~/.jobpilot.db once instead of passing --db every time.
 """
 
 from __future__ import annotations
@@ -10,6 +17,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import sys
 
 from .config import load_settings
 from .db import DB
@@ -17,7 +25,15 @@ from .pipeline import run
 
 _DEFAULT_CRITERIA = "config/criteria.yaml"
 _DEFAULT_COMPANIES = "config/companies.yaml"
-_DEFAULT_DB = "jobpilot.db"
+_DEFAULT_DB = os.environ.get("JOBPILOT_DB", "jobpilot.db")
+
+
+def _resolve(db: DB, ident: str):
+    row = db.get(ident) or db.find(ident)
+    if row is None:
+        sys.exit(f"No single job matches id {ident!r}. Use `list` to see ids "
+                 "(the first 8+ characters are enough).")
+    return row
 
 
 def _cmd_run(args) -> None:
@@ -38,10 +54,109 @@ def _cmd_list(args) -> None:
     db = DB(args.db)
     try:
         for row in db.recent(status=args.status, limit=args.limit):
-            print(f"[{row['score']:3d}] {row['title']} — {row['company']} "
-                  f"({row['status']})  {row['url']}")
+            print(f"{row['dedup_key'][:10]}  [{row['score']:3d}] {row['title']} — "
+                  f"{row['company']} ({row['status']})  {row['url']}")
     finally:
         db.close()
+
+
+def _cmd_dashboard(args) -> None:
+    from .dashboard import serve
+    serve(args.db, port=args.port)
+
+
+def _cmd_tailor(args) -> None:
+    from .tailor import TailorError, tailor_job_in_db
+    db = DB(args.db)
+    try:
+        row = _resolve(db, args.id)
+    finally:
+        db.close()
+    print(f"Tailoring for: {row['title']} — {row['company']} (Claude Code, Pro plan)…")
+    try:
+        res = tailor_job_in_db(args.db, row["dedup_key"])
+    except TailorError as exc:
+        sys.exit(f"Tailoring failed: {exc}")
+    print(f"Saved: {res.resume_path}")
+    for c in res.changes:
+        print(f"  - {c}")
+    if res.job_words:
+        print("Check these job-ad words that aren't in your base resume: "
+              + ", ".join(res.job_words[:20]))
+
+
+def _cmd_apply(args) -> None:
+    from .apply import assisted_apply
+    db = DB(args.db)
+    try:
+        row = _resolve(db, args.id)
+    finally:
+        db.close()
+    print(f"Opening: {row['title']} — {row['company']}\n"
+          "Click Fill on each form page, review everything, Submit yourself, then "
+          "click “I submitted it”.")
+    outcome = assisted_apply(args.db, row["dedup_key"])
+    print({"submitted": "Marked as applied.", "skip": "Left as is.",
+           "closed": "Window closed; left as is."}.get(outcome, outcome))
+
+
+def _cmd_verify(args) -> None:
+    """Verify stored jobs that predate verification (or all with --all)."""
+    from .verify import verify_jobs
+    settings = load_settings(args.criteria, args.companies)
+    db = DB(args.db)
+    try:
+        q = "SELECT * FROM jobs WHERE status IN ('new','approved')"
+        if not args.all:
+            q += " AND (employer_type IS NULL OR employer_type = '')"
+        rows = db.conn.execute(q).fetchall()
+        jobs = [_row_to_job(r) for r in rows]
+        print(f"Verifying {len(jobs)} job(s)…")
+        results = verify_jobs(jobs, settings.criteria)
+        dropped = 0
+        for job in jobs:
+            v = results.get(job.dedup_key)
+            if v is None:
+                continue
+            cached = db.company_verdict(job.company)
+            if cached is not None and cached["source"] == "user":
+                v.employer_type, v.employer_reason = cached["verdict"], "marked by you"
+            elif v.employer_type in ("direct", "consultancy"):
+                db.set_company_verdict(job.company, v.employer_type, v.employer_reason)
+            fields = dict(ats=v.ats, remote_verified=v.remote, salary=v.salary,
+                          employer_type=v.employer_type, employer_reason=v.employer_reason,
+                          link_ok=int(v.ok), link_note=v.note)
+            if v.description:
+                fields["description"] = v.description[:15000]
+            db.update_fields(job.dedup_key, **fields)
+            if v.employer_type == "consultancy" and settings.criteria.drop_consultancies:
+                db.set_status(job.dedup_key, "skipped")
+                dropped += 1
+            print(f"  {job.dedup_key[:10]}  {v.employer_type:11} {v.remote:8} "
+                  f"{(v.salary or '-'):24} {job.title[:50]} — {job.company}")
+        print(f"Done. {dropped} consultancy job(s) moved to Skipped.")
+    finally:
+        db.close()
+
+
+def _row_to_job(row):
+    from .models import Job
+    r = dict(row)
+    return Job(
+        source=r.get("source") or "", title=r.get("title") or "",
+        company=r.get("company") or "", url=r.get("url") or "",
+        location=r.get("location") or "", description=r.get("description") or "",
+        remote=bool(r.get("remote", False)), workplace=r.get("workplace") or "",
+        comp=r.get("comp") or "", posted_at=r.get("posted_at") or "",
+        external_id=r.get("external_id") or "", publisher=r.get("publisher") or "",
+        score=r.get("score") or 0, reason=r.get("reason") or "",
+        flags=(r["flags"].split(",") if r.get("flags") else []),
+        ats=r.get("ats") or "", remote_verified=r.get("remote_verified") or "",
+        salary=r.get("salary") or "", employer_type=r.get("employer_type") or "",
+        employer_reason=r.get("employer_reason") or "",
+        link_ok=None if r.get("link_ok") is None else bool(r["link_ok"]),
+        link_note=r.get("link_note") or "",
+    )
 
 
 def _cmd_weekly(args) -> None:
@@ -59,23 +174,8 @@ def _cmd_weekly(args) -> None:
             (cutoff,)
         ).fetchall()
 
-        jobs = [Job(
-            source=row["source"],
-            title=row["title"],
-            company=row["company"],
-            url=row["url"],
-            location=row["location"],
-            description="",
-            remote=bool(dict(row).get("remote", False)),
-            workplace=row["workplace"],
-            comp=row["comp"],
-            posted_at=row["posted_at"],
-            external_id=row["external_id"],
-            publisher=dict(row).get("publisher", "") or "",
-            score=row["score"],
-            reason=row["reason"],
-            flags=(row["flags"].split(",") if dict(row).get("flags") else []),
-        ) for row in rows]
+        jobs = [_row_to_job(row) for row in rows
+                if (row["status"] or "new") not in ("skipped",)]
 
         print(f"Weekly digest: {len(jobs)} jobs from past 7 days")
         fired = notify_weekly(jobs)
@@ -108,7 +208,24 @@ def main(argv=None) -> None:
     pw = sub.add_parser("weekly", help="send weekly digest email (past 7 days)")
     pw.set_defaults(func=_cmd_weekly)
 
+    pd = sub.add_parser("dashboard", help="apply queue at http://127.0.0.1:8765")
+    pd.add_argument("--port", type=int, default=8765)
+    pd.set_defaults(func=_cmd_dashboard)
+
+    pv = sub.add_parser("verify", help="verify stored jobs (remote/salary/employer)")
+    pv.add_argument("--all", action="store_true", help="re-verify already-checked jobs too")
+    pv.set_defaults(func=_cmd_verify)
+
+    pt = sub.add_parser("tailor", help="tailor your resume for one job (Claude Pro)")
+    pt.add_argument("id")
+    pt.set_defaults(func=_cmd_tailor)
+
+    pa = sub.add_parser("apply", help="open the job; browser fills, you submit")
+    pa.add_argument("id")
+    pa.set_defaults(func=_cmd_apply)
+
     args = p.parse_args(argv)
+    args.db = os.path.expanduser(args.db)
     args.func(args)
 
 

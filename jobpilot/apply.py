@@ -280,7 +280,7 @@ _TOOLBAR_JS = r"""
              border:1px solid #d0d7de;border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.18);
              padding:10px 12px;max-width:340px}
         .t{font-weight:700;margin-bottom:6px} .row{display:flex;gap:6px;flex-wrap:wrap}
-        button{font:600 12px inherit;border-radius:6px;border:1px solid #d0d7de;padding:6px 10px;cursor:pointer;background:#f6f8fa}
+        button{font-family:inherit;font-weight:600;font-size:12px;border-radius:6px;border:1px solid #d0d7de;padding:6px 10px;cursor:pointer;background:#f6f8fa}
         #fill{background:#1f883d;color:#fff;border-color:#1f883d}
         #msg{margin-top:8px;color:#57606a;white-space:pre-wrap;max-height:160px;overflow:auto}
       </style>
