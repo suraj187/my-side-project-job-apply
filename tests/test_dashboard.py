@@ -44,8 +44,9 @@ def _post(client, url, token, **data):
 
 def test_queue_lists_jobs_with_badges(env):
     client, token, dbp, gk, ek = env
-    html = client.get("/queue?status=new").get_data(as_text=True)
-    assert "SailPoint IAM Engineer" in html and "Direct" in html and "Remote ✓" in html
+    html = client.get("/queue?status=new&sort=source").get_data(as_text=True)
+    assert "SailPoint IAM Engineer" in html and "Direct employer" in html
+    assert "Company: <b>Acme Corp</b>" in html
     assert "$150,000 – $170,000/yr" in html
     assert html.index("SailPoint IAM Engineer") < html.index("Evil Inc")   # tier 1 first
     assert "Apply as" not in html          # New tab: just Approve / Skip
@@ -85,7 +86,9 @@ def test_two_people_flow(env):
     assert "SailPoint IAM Engineer" in approved          # Mamata still to apply
     assert "Apply as Mamata ↗" in approved and "Apply as Suraj ↗" not in approved
     applied = client.get("/queue?status=applied").get_data(as_text=True)
-    assert "SailPoint IAM Engineer" in applied and "Applied this week: <b>Suraj 1 · Mamata 0</b>" in applied
+    assert "SailPoint IAM Engineer" in applied
+    assert "<b>1</b><span>Suraj applied this week" in applied
+    assert "<b>0</b><span>Mamata applied this week" in applied
 
     _post(client, f"/job/{gk}/app", token, person="mamata", status="applied")
     approved = client.get("/queue?status=approved").get_data(as_text=True)

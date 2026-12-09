@@ -63,6 +63,7 @@ _LATER_COLUMNS = {
     "notion_row_id": "TEXT",
     "tier": "INTEGER",
     "description": "TEXT",
+    "apply_url": "TEXT",
     # verification (verify.py)
     "ats": "TEXT",
     "remote_verified": "TEXT",
@@ -90,7 +91,7 @@ _APP_EDITABLE = {"resume_path", "tailor_state", "tailor_note"}
 _EDITABLE = {
     "status", "resume_path", "tailor_state", "tailor_note", "notes",
     "description", "ats", "remote_verified", "salary", "employer_type",
-    "employer_reason", "link_ok", "link_note", "applied_at",
+    "employer_reason", "link_ok", "link_note", "applied_at", "score", "flags",
 }
 
 # Verification fields copied from a Job onto its row.
@@ -148,14 +149,14 @@ class DB:
                 posted_at, external_id, publisher, score, reason, flags, status,
                 first_seen, last_seen, status_changed_at, tier, description,
                 ats, remote_verified, salary, employer_type, employer_reason,
-                link_ok, link_note)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                link_ok, link_note, apply_url)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (row["dedup_key"], row["source"], row["title"], row["company"], row["url"],
              row["location"], row["workplace"], row["comp"], row["posted_at"],
              row["external_id"], row.get("publisher", ""), row["score"], row["reason"],
              row["flags"], "new", now, now, now, row.get("tier"),
              row.get("description", ""),
-             *(row.get(f) for f in _VERIFY_FIELDS)),
+             *(row.get(f) for f in _VERIFY_FIELDS), row.get("apply_url", "")),
         )
         self.conn.commit()
         return True

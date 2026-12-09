@@ -5,8 +5,8 @@
 Flow per job:  New -> Approve -> (per person) Tailor -> Apply as <name>
                -> Applied -> Interview / Offer / Rejected    (or Skip the job)
 
-Triage (Approve/Skip) is shared; each person's tailored resume and application
-status are their own, so "Suraj applied" still lets Mamata apply.
+Triage (Approve/Skip) is shared; each person's tailored resume, match rating and
+application status are their own, so "Suraj applied" still lets Mamata apply.
 
 Only listens on 127.0.0.1. Every POST carries a per-process token, and requests
 whose Host isn't localhost are refused, so other websites can't drive it.
@@ -22,22 +22,25 @@ import sys
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Optional
 
 from flask import (Flask, abort, flash, redirect, render_template_string, request,
                    send_file, url_for)
 from markupsafe import escape
 
 from .db import APP_STATUSES, DB, STATUSES
+from .match import match, resume_skills
 from .profiles import get_person, list_people, owns, profile_root
-from .tailor import TailorError, job_dir, tailor_job_in_db
+from .tailor import TailorError, base_resume_path, job_dir, tailor_job_in_db
 
 log = logging.getLogger("jobpilot.dashboard")
 
 _TABS = ("new", "approved", "applied", "interview", "offer", "rejected", "skipped")
-_JOB_NEXT = {   # shared triage buttons: status -> [(label, new status)]
-    "new": [("Approve", "approved"), ("Skip", "skipped")],
-    "approved": [("Skip job", "skipped")],
-    "skipped": [("Back to new", "new")],
+_SORTS = {"newest": "Newest", "match": "Best match", "source": "LinkedIn / Indeed first"}
+_JOB_NEXT = {   # shared triage buttons: status -> [(label, new status, style)]
+    "new": [("Approve", "approved", "dark"), ("Skip", "skipped", "")],
+    "approved": [("Skip job", "skipped", "")],
+    "skipped": [("Back to new", "new", "")],
 }
 _APP_NEXT = {   # per-person buttons
     "applied": [("Interview", "interview"), ("Rejected", "rejected")],
@@ -45,111 +48,254 @@ _APP_NEXT = {   # per-person buttons
     "rejected": [("Undo", "applied")],
     "offer": [],
 }
-_APP_BADGE = {"applied": "ok", "interview": "ok", "offer": "ok", "rejected": "bad"}
 
-_BASE = r"""<!doctype html><html><head><meta charset="utf-8">
+_BASE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 {% if refresh %}<meta http-equiv="refresh" content="{{ refresh }}">{% endif %}
 <title>JobPilot{% if title %} · {{ title }}{% endif %}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <style>
-:root{--bg:#fff;--fg:#1f2328;--mut:#57606a;--line:#d0d7de;--card:#f6f8fa;--acc:#0969da;
-      --ok:#1a7f37;--warn:#9a6700;--bad:#cf222e;--btn:#f6f8fa}
-@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--fg:#e6edf3;--mut:#8b949e;--line:#30363d;
-      --card:#161b22;--acc:#4493f8;--ok:#3fb950;--warn:#d29922;--bad:#f85149;--btn:#21262d}}
-*{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--fg);
-  font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
-a{color:var(--acc);text-decoration:none} a:hover{text-decoration:underline}
-header{display:flex;gap:16px;align-items:center;padding:12px 20px;border-bottom:1px solid var(--line);flex-wrap:wrap}
-header b{font-size:16px} .stat{color:var(--mut)}
-main{padding:16px 20px;max-width:1320px;margin:0 auto}
-.tabs{display:flex;gap:4px;flex-wrap:wrap;margin-bottom:14px}
-.tabs a{padding:6px 12px;border:1px solid var(--line);border-radius:20px;color:var(--fg)}
-.tabs a.on{background:var(--fg);color:var(--bg);border-color:var(--fg)}
-table{width:100%;border-collapse:collapse} th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line);vertical-align:top}
-th{color:var(--mut);font-weight:600;font-size:12px}
-.b{display:inline-block;padding:1px 8px;border-radius:20px;font-size:12px;border:1px solid var(--line);white-space:nowrap}
-.ok{color:var(--ok);border-color:var(--ok)} .warn{color:var(--warn);border-color:var(--warn)} .bad{color:var(--bad);border-color:var(--bad)}
-.mut{color:var(--mut)} .score{font-weight:700}
-form.i{display:inline} button{font-family:inherit;font-weight:600;font-size:12px;padding:5px 10px;border-radius:6px;border:1px solid var(--line);
-  background:var(--btn);color:var(--fg);cursor:pointer;margin:1px} button.go{background:#1f883d;color:#fff;border-color:#1f883d}
-.who{display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:3px 0}
-.who+.who{border-top:1px dashed var(--line)} .who .n{font-weight:700;min-width:64px}
-.flash{padding:10px 12px;border:1px solid var(--line);background:var(--card);border-radius:8px;margin-bottom:12px}
-.card{border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:14px;background:var(--card)}
-pre.desc{white-space:pre-wrap;font-family:inherit;font-size:13px;line-height:1.5;max-height:520px;overflow:auto;margin:0}
-textarea{width:100%;min-height:80px;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:8px;font:inherit}
-.grid{display:grid;grid-template-columns:2fr 1fr;gap:16px} @media (max-width:900px){.grid{grid-template-columns:1fr}}
-.empty{padding:40px;text-align:center;color:var(--mut)}
+/* VOICE  work: a planning office's ledger of open roles
+   IDEA   a ruled register; each role is an entry, the verdict sits in the margin
+   PICTURE the ruled job table itself, match rating set large in the right margin
+   COLOUR stone ground, black ink, white panels, brick for the one action that matters
+   TYPE   Schibsted Grotesk 700 for titles and figures, 400/500 for text
+   LAYOUT laptop: header figures right, tabs, toolbar, the register; phone: entries stack */
+:root{--bg:#e7e4df;--panel:#fff;--ink:#141312;--mut:#5f5a54;--rule:#d6d1ca;--soft:#f3f1ed;
+      --brick:#c8371e;--brick-ink:#fff;--ok:#2d7a4b;--warn:#9a6200;--bad:#c8371e}
+@media (prefers-color-scheme:dark){:root{--bg:#171513;--panel:#201d1a;--ink:#ece9e4;--mut:#a39c94;
+      --rule:#35312c;--soft:#2a2622;--brick:#e0533a;--ok:#5fbf86;--warn:#d9a441;--bad:#ff7a63}}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 "Schibsted Grotesk",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;overflow-x:clip}
+a{color:inherit;text-decoration-color:var(--rule);text-underline-offset:3px}
+a:hover{text-decoration-color:var(--ink)}
+.wrap{max-width:1240px;margin:0 auto;padding-left:max(4vw,16px);padding-right:max(4vw,16px)}
+header.top{padding-block:28px 18px;display:flex;flex-wrap:wrap;gap:20px 40px;align-items:flex-end;justify-content:space-between}
+header.top h1{margin:0;font-size:34px;line-height:1.05;letter-spacing:-.02em;font-weight:800}
+header.top p{margin:4px 0 0;color:var(--mut)}
+.figs{display:flex;gap:28px;flex-wrap:wrap}
+.fig{display:flex;flex-direction:column}
+.fig b{font-size:28px;font-weight:700;letter-spacing:-.02em;line-height:1.1;font-variant-numeric:tabular-nums}
+.fig span{color:var(--mut);font-size:13px}
+nav.tabs{display:flex;gap:2px;flex-wrap:wrap;border-bottom:1px solid var(--rule);margin-top:8px}
+nav.tabs a{padding:10px 14px;text-decoration:none;color:var(--mut);border-bottom:2px solid transparent;margin-bottom:-1px;font-weight:500}
+nav.tabs a.on{color:var(--ink);border-color:var(--ink);font-weight:700}
+nav.tabs a i{font-style:normal;font-variant-numeric:tabular-nums;color:var(--mut);margin-left:4px;font-weight:500}
+.bar{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;padding-block:14px}
+.seg{display:inline-flex;border:1px solid var(--rule);border-radius:8px;overflow:hidden;background:var(--panel)}
+.seg a{padding:7px 12px;text-decoration:none;color:var(--mut);font-size:14px}
+.seg a.on{background:var(--ink);color:var(--bg);font-weight:600}
+.chk{display:inline-flex;gap:6px;align-items:center;font-size:14px;color:var(--mut);cursor:pointer}
+.chk input{width:16px;height:16px;accent-color:var(--ink)}
+.search{margin-left:auto;flex:1 1 220px;max-width:320px;font:inherit;font-size:16px;padding:8px 12px;border:1px solid var(--rule);border-radius:8px;background:var(--panel);color:var(--ink)}
+.register{background:var(--panel);border:1px solid var(--rule);border-radius:12px;margin-bottom:40px}
+.entry{display:grid;grid-template-columns:minmax(0,1fr) 190px;gap:18px 28px;padding:20px 22px;border-top:1px solid var(--rule)}
+.entry:first-child{border-top:0}
+.entry h2{margin:0;font-size:19px;line-height:1.25;letter-spacing:-.01em;font-weight:700}
+.entry h2 a{text-decoration:none}.entry h2 a:hover{text-decoration:underline}
+.co{margin:3px 0 0;font-size:15px}.co b{font-weight:600}
+dl.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:6px 18px;margin:12px 0 0}
+dl.facts div{display:flex;flex-direction:column}
+dl.facts dt{color:var(--mut);font-size:13px}
+dl.facts dd{margin:0;font-weight:500}
+.tags{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
+.tag{font-size:13px;padding:2px 9px;border-radius:6px;background:var(--soft);white-space:nowrap}
+.tag.ok{color:var(--ok)}.tag.warn{color:var(--warn)}.tag.bad{color:var(--bad)}
+.skills{margin:12px 0 0;font-size:14px;color:var(--mut)}
+.skills b{color:var(--ink);font-weight:600}
+.snip{margin:10px 0 0;color:var(--mut);font-size:14px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.margin{border-left:1px solid var(--rule);padding-left:22px;display:flex;flex-direction:column;gap:10px}
+.verdict .pct{font-size:40px;font-weight:800;line-height:1;letter-spacing:-.03em;font-variant-numeric:tabular-nums}
+.verdict .lbl{font-size:13px;color:var(--mut);margin-top:4px}
+.meter{height:6px;border-radius:3px;background:var(--soft);overflow:hidden;margin-top:8px}
+.meter i{display:block;height:100%;background:var(--ink)}
+.band-ok .pct{color:var(--ok)}.band-ok .meter i{background:var(--ok)}
+.band-mid .pct{color:var(--warn)}.band-mid .meter i{background:var(--warn)}
+.band-low .pct{color:var(--bad)}.band-low .meter i{background:var(--bad)}
+.band-none .pct{color:var(--mut);font-size:22px}
+.other{font-size:13px;color:var(--mut)}.other b{color:var(--ink);font-variant-numeric:tabular-nums}
+.acts{display:flex;flex-wrap:wrap;gap:6px}
+form.i{display:inline}
+button{font:inherit;font-size:14px;font-weight:600;min-height:36px;padding:6px 14px;border-radius:8px;border:1px solid var(--rule);background:var(--panel);color:var(--ink);cursor:pointer}
+button:hover{border-color:var(--ink)}
+button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid var(--brick);outline-offset:2px}
+button.dark{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+button.go{background:var(--brick);color:var(--brick-ink);border-color:var(--brick)}
+.people{grid-column:1/-1;border-top:1px dashed var(--rule);padding-top:12px;display:flex;flex-direction:column;gap:10px}
+.who{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center}
+.who .n{font-weight:700;min-width:72px}
+.who .st{font-size:14px;color:var(--mut)}
+.who .st.ok{color:var(--ok);font-weight:600}.who .st.bad{color:var(--bad);font-weight:600}
+.flash{padding:12px 16px;border:1px solid var(--rule);background:var(--panel);border-radius:10px;margin:14px 0}
+.empty{padding:56px 20px;text-align:center;color:var(--mut)}
+.empty b{display:block;color:var(--ink);font-size:18px;margin-bottom:6px}
+/* job page */
+.jhead{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:20px 40px;align-items:end;padding-block:24px 18px;border-bottom:1px solid var(--rule)}
+.jhead h1{margin:0;font-size:clamp(28px,4vw,40px);line-height:1.08;letter-spacing:-.02em;font-weight:800}
+.jhead .co{font-size:17px;margin-top:8px}
+.cols{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:22px;padding-block:22px 48px}
+.panel{background:var(--panel);border:1px solid var(--rule);border-radius:12px;padding:18px 20px;margin-bottom:18px}
+.panel h3{margin:0 0 12px;font-size:16px;font-weight:700}
+table.facts{width:100%;border-collapse:collapse}
+table.facts th{width:38%;text-align:left;color:var(--mut);font-weight:400;padding:8px 10px 8px 0;border-top:1px solid var(--rule);vertical-align:top}
+table.facts td{padding:8px 0;border-top:1px solid var(--rule);font-weight:500;overflow-wrap:anywhere}
+table.facts tr:first-child th,table.facts tr:first-child td{border-top:0}
+.desc{white-space:pre-wrap;font-size:15px;line-height:1.6;max-height:70vh;overflow:auto}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.chip{font-size:13px;padding:2px 9px;border-radius:6px;background:var(--soft)}
+.chip.miss{background:transparent;border:1px solid var(--bad);color:var(--bad)}
+pre.review{white-space:pre-wrap;font:inherit;font-size:13px;color:var(--mut);margin:8px 0 0;max-height:240px;overflow:auto}
+textarea{width:100%;min-height:90px;font:inherit;font-size:16px;background:var(--bg);color:var(--ink);border:1px solid var(--rule);border-radius:8px;padding:10px}
+@media (max-width:760px){
+ .entry{grid-template-columns:minmax(0,1fr);padding:18px 16px}
+ .margin{border-left:0;padding-left:0;border-top:1px solid var(--rule);padding-top:14px;flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:space-between}
+ .cols,.jhead{grid-template-columns:minmax(0,1fr)}
+ .search{max-width:none;margin-left:0}
+}
 </style></head><body>
-<header><b>JobPilot</b>
-  <span class="stat">Applied this week: <b>{{ week }}</b></span>
-  <span class="stat">Approved, waiting: <b>{{ counts.approved }}</b></span>
-  <span class="stat">New: <b>{{ counts.new }}</b></span></header>
-<main>
-{% if not people %}<div class="flash">No profile yet. Create <code>{{ root }}/answers.yaml</code>
- (copy <code>config/answers.example.yaml</code>) to tailor and apply.</div>{% endif %}
+<div class="wrap">
+<header class="top"><div><h1><a href="{{ url_for('queue', status='new') }}" style="text-decoration:none">JobPilot</a></h1>
+ <p>SailPoint roles, verified, ranked against your resume.</p></div>
+ <div class="figs">
+  {% for name, n in week %}<div class="fig"><b>{{ n }}</b><span>{{ name }} applied this week</span></div>{% endfor %}
+  <div class="fig"><b>{{ counts.approved }}</b><span>Approved, to apply</span></div>
+  <div class="fig"><b>{{ counts.new }}</b><span>New to review</span></div>
+ </div></header>
+{% if not people %}<div class="flash">No profile yet. Create <code>{{ root }}/answers.yaml</code> (copy <code>config/answers.example.yaml</code>) to see match ratings, tailor and apply.</div>{% endif %}
 {% with msgs = get_flashed_messages() %}{% for m in msgs %}<div class="flash">{{ m }}</div>{% endfor %}{% endwith %}
 {{ body|safe }}
-</main></body></html>"""
+</div></body></html>"""
 
 _QUEUE = r"""
-<div class="tabs">{% for t in tabs %}<a href="{{ url_for('queue', status=t) }}" class="{{ 'on' if t == status }}">{{ t|capitalize }} ({{ counts[t] }})</a>{% endfor %}</div>
-{% if not rows %}<div class="empty">Nothing here.{% if status == 'new' %} New matches arrive with each scheduled run.{% endif %}</div>{% else %}
-<table><thead><tr><th>Score</th><th>Role</th><th>Employer</th><th>Remote</th><th>Salary</th><th>Found</th><th style="min-width:360px">Actions</th></tr></thead><tbody>
-{% for r in rows %}<tr>
- <td><span class="score">{{ r.score }}</span><br><span class="mut">T{{ r.tier or 2 }}</span></td>
- <td><a href="{{ url_for('job', key=r.dedup_key) }}"><b>{{ r.title }}</b></a><br>
-   <span class="mut">{{ r.company }} · {{ r.publisher or r.source }}{% if r.ats and r.ats != 'other' %} · {{ r.ats }}{% endif %}</span>
-   {% for f in (r.flags or '').split(',') if f %}<span class="b warn">{{ f }}</span> {% endfor %}</td>
- <td>{{ emp(r)|safe }}</td><td>{{ rem(r)|safe }}</td>
- <td>{{ r.salary or r.comp or '' }}</td><td class="mut">{{ ago(r.first_seen) }}</td>
- <td>{{ actions(r)|safe }}</td></tr>{% endfor %}
-</tbody></table>{% endif %}"""
+<nav class="tabs">{% for t in tabs %}<a href="{{ url_for('queue', status=t, sort=sort) }}" class="{{ 'on' if t == status }}">{{ t|capitalize }}<i>{{ counts[t] }}</i></a>{% endfor %}</nav>
+<div class="bar">
+ <div class="seg" role="group" aria-label="Sort">{% for k, label in sorts.items() %}<a href="{{ url_for('queue', status=status, sort=k) }}" class="{{ 'on' if k == sort }}">{{ label }}</a>{% endfor %}</div>
+ <label class="chk"><input type="checkbox" id="f-remote"> Remote only</label>
+ <label class="chk"><input type="checkbox" id="f-salary"> Has salary</label>
+ <label class="chk"><input type="checkbox" id="f-direct"> Direct employer only</label>
+ <input class="search" id="f-q" type="search" placeholder="Search title or company" aria-label="Search">
+</div>
+{% if not items %}<div class="register"><div class="empty"><b>Nothing here yet</b>{% if status == 'new' %}New SailPoint roles arrive with each run: weekdays at 9am, 2pm and 9pm.{% else %}Jobs move here as you work through them.{% endif %}</div></div>{% else %}
+<div class="register" id="reg">
+{% for it in items %}{% set r = it.r %}
+<article class="entry" data-remote="{{ 1 if it.remote == 'remote' else 0 }}" data-salary="{{ 1 if (r.salary or r.comp) else 0 }}" data-direct="{{ 1 if r.employer_type == 'direct' else 0 }}" data-q="{{ (r.title ~ ' ' ~ r.company)|lower }}">
+ <div>
+  <h2><a href="{{ url_for('job', key=r.dedup_key) }}">{{ r.title }}</a></h2>
+  <p class="co">Company: <b>{{ r.company or 'not listed' }}</b></p>
+  <dl class="facts">
+   <div><dt>Location</dt><dd>{{ r.location or 'Not listed' }}</dd></div>
+   <div><dt>{{ it.when_label }}</dt><dd>{{ it.when }}</dd></div>
+   <div><dt>Salary</dt><dd>{{ r.salary or r.comp or 'Not listed' }}</dd></div>
+   <div><dt>Found on</dt><dd>{{ r.publisher or r.source }}{% if r.ats and r.ats not in ('other', 'linkedin', 'indeed', 'ziprecruiter', 'adzuna') %} · applies via {{ r.ats|capitalize }}{% endif %}</dd></div>
+  </dl>
+  <div class="tags">{{ tags(r)|safe }}</div>
+  {% if it.main and it.main.pct is not none %}<p class="skills">{% if it.main.have %}Your skills it asks for: <b>{{ it.main.have[:6]|join(', ') }}</b>{% if it.main.have|length > 6 %} and {{ it.main.have|length - 6 }} more{% endif %}.{% endif %}{% if it.main.missing %} Not on your resume: {{ it.main.missing[:4]|join(', ') }}.{% endif %}</p>{% endif %}
+  {% if r.description %}<p class="snip">{{ r.description[:400] }}</p>{% endif %}
+ </div>
+ <div class="margin">
+  {% if it.main %}<div class="verdict band-{{ it.main.band }}"><div class="pct">{{ it.main.pct ~ '%' if it.main.pct is not none else '—' }}</div>
+   <div class="lbl">{{ it.main.label }}{% if people|length > 1 %} for {{ people[0].name }}{% endif %}</div>
+   {% if it.main.pct is not none %}<div class="meter"><i style="width:{{ it.main.pct }}%"></i></div>{% endif %}</div>
+  {% for p, m in it.others %}<div class="other">{{ p.name }}: <b>{{ m.pct ~ '%' if m.pct is not none else '—' }}</b> {{ m.label|lower }}</div>{% endfor %}{% endif %}
+  <div class="other">Fit score {{ r.score }}</div>
+  <div class="acts">{{ job_actions(r)|safe }}</div>
+ </div>
+ {% if it.lines %}<div class="people">{{ it.lines|safe }}</div>{% endif %}
+</article>{% endfor %}
+</div>{% endif %}
+<script>{
+ const ids=['f-remote','f-salary','f-direct'],q=document.getElementById('f-q');
+ const load=()=>{try{return JSON.parse(localStorage.getItem('jp-filters')||'{}')}catch(e){return {}}};
+ const save=s=>{try{localStorage.setItem('jp-filters',JSON.stringify(s))}catch(e){}};
+ const st=load();ids.forEach(i=>{const el=document.getElementById(i);if(el)el.checked=!!st[i]});
+ const apply=()=>{const s={};ids.forEach(i=>s[i]=document.getElementById(i).checked);save(s);
+  const text=(q.value||'').trim().toLowerCase();
+  document.querySelectorAll('.entry').forEach(e=>{
+   e.hidden=(s['f-remote']&&e.dataset.remote!=='1')||(s['f-salary']&&e.dataset.salary!=='1')||
+            (s['f-direct']&&e.dataset.direct!=='1')||(text&&!e.dataset.q.includes(text));});};
+ ids.forEach(i=>document.getElementById(i).addEventListener('change',apply));
+ q.addEventListener('input',apply);apply();
+}</script>"""
 
 _JOB = r"""
-<p><a href="{{ url_for('queue', status=back_tab) }}">← {{ back_tab|capitalize }}</a></p>
-<h2 style="margin:0">{{ r.title }}</h2>
-<p class="mut">{{ r.company }} · {{ r.location or 'location n/a' }} · {{ r.publisher or r.source }}
- · score <b>{{ r.score }}</b> · {{ r.status }}</p>
-<p>{{ emp(r)|safe }} {{ rem(r)|safe }} {% if r.salary or r.comp %}<span class="b">{{ r.salary or r.comp }}</span>{% endif %}
- {% if r.ats %}<span class="b">applies via {{ r.ats }}</span>{% endif %}
- {% if r.link_ok == 0 %}<span class="b bad">link: {{ r.link_note }}</span>{% endif %}</p>
-<p>{% if (r.url or '').startswith(('https://', 'http://')) %}<a href="{{ r.url }}" target="_blank" rel="noopener noreferrer">Open posting ↗</a>{% endif %}</p>
-<div class="card">{{ actions(r, detail=True)|safe }}</div>
-<div class="grid"><div>
- <div class="card"><b>Job description</b><pre class="desc">{{ r.description or 'No description saved — open the posting.' }}</pre></div>
+<div class="jhead"><div>
+  <p style="margin:0"><a href="{{ url_for('queue', status=back_tab) }}">Back to {{ back_tab|capitalize }}</a></p>
+  <h1 style="margin-top:10px">{{ r.title }}</h1>
+  <p class="co">Company: <b>{{ r.company or 'not listed' }}</b></p>
+  <div class="tags">{{ tags(r)|safe }}</div></div>
+ {% if mains %}<div class="verdict band-{{ mains[0][1].band }}"><div class="pct">{{ mains[0][1].pct ~ '%' if mains[0][1].pct is not none else '—' }}</div>
+  <div class="lbl">{{ mains[0][1].label }} for {{ mains[0][0].name }}</div></div>{% endif %}
+</div>
+<div class="cols"><div>
+ <div class="panel"><h3>Apply</h3>
+  <div class="acts" style="margin-bottom:10px">{% if (r.apply_url or '').startswith(('https://','http://')) %}<a href="{{ r.apply_url }}" target="_blank" rel="noopener noreferrer">Company's apply page</a>&nbsp;&nbsp;{% endif %}{% if (r.url or '').startswith(('https://','http://')) %}<a href="{{ r.url }}" target="_blank" rel="noopener noreferrer">Posting on {{ r.publisher or r.source }}</a>{% endif %}</div>
+  <div class="acts">{{ job_actions(r)|safe }}</div>
+  {% if lines %}<div class="people" style="margin-top:14px">{{ lines|safe }}</div>{% endif %}</div>
+ <div class="panel"><h3>Job description</h3><div class="desc">{{ r.description or 'No description saved. Open the posting.' }}</div></div>
 </div><div>
- {% for p, review in reviews %}<div class="card"><b>{{ p.name }}'s tailored resume — what to check</b>
-  <pre class="desc" style="margin-top:8px;max-height:260px">{{ review }}</pre></div>{% endfor %}
- <div class="card"><b>Employer</b><p class="mut">{{ r.employer_reason or 'not verified yet' }}</p>
+ <div class="panel"><h3>At a glance</h3><table class="facts">
+  <tr><th>Company</th><td>{{ r.company or 'Not listed' }}</td></tr>
+  <tr><th>Location</th><td>{{ r.location or 'Not listed' }}</td></tr>
+  <tr><th>Remote</th><td>{{ remote_text(r) }}</td></tr>
+  <tr><th>Salary</th><td>{{ r.salary or r.comp or 'Not listed' }}</td></tr>
+  <tr><th>{{ when_label }}</th><td>{{ when }}</td></tr>
+  <tr><th>Found on</th><td>{{ r.publisher or r.source }}</td></tr>
+  <tr><th>Applies via</th><td>{{ (r.ats or 'unknown')|capitalize }}</td></tr>
+  <tr><th>Employer check</th><td>{{ emp_text(r) }}</td></tr>
+  <tr><th>Fit score</th><td>{{ r.score }} / 100{% if r.reason %} ({{ r.reason }}){% endif %}</td></tr>
+ </table></div>
+ {% for p, m in mains %}<div class="panel"><h3>{{ p.name }}: {{ m.label|lower }}{% if m.pct is not none %} ({{ m.pct }}%){% endif %}</h3>
+  {% if m.have %}<div>On the resume</div><div class="chips">{% for s in m.have %}<span class="chip">{{ s }}</span>{% endfor %}</div>{% endif %}
+  {% if m.missing %}<div style="margin-top:10px">Asked for, not on the resume</div><div class="chips">{% for s in m.missing %}<span class="chip miss">{{ s }}</span>{% endfor %}</div>{% endif %}
+  {% for rp, review in reviews if rp == p.slug %}<pre class="review">{{ review }}</pre>{% endfor %}</div>{% endfor %}
+ <div class="panel"><h3>Employer</h3><p style="margin:0 0 10px;color:var(--mut)">{{ r.employer_reason or 'Not verified yet.' }}</p>
   <form class="i" method="post" action="{{ url_for('company') }}"><input type="hidden" name="t" value="{{ token }}">
    <input type="hidden" name="company" value="{{ r.company }}"><input type="hidden" name="back" value="{{ r.dedup_key }}">
    <button name="verdict" value="direct">Direct employer</button>
-   <button name="verdict" value="consultancy">Consultancy — hide this company</button></form></div>
- <div class="card"><b>Notes</b><form method="post" action="{{ url_for('notes', key=r.dedup_key) }}">
-  <input type="hidden" name="t" value="{{ token }}"><textarea name="notes">{{ r.notes or '' }}</textarea>
-  <button>Save notes</button></form></div>
+   <button name="verdict" value="consultancy">Consultancy: hide this company</button></form></div>
+ <div class="panel"><h3>Notes</h3><form method="post" action="{{ url_for('notes', key=r.dedup_key) }}">
+  <input type="hidden" name="t" value="{{ token }}"><textarea name="notes" id="notes">{{ r.notes or '' }}</textarea>
+  <div style="margin-top:8px"><button>Save notes</button></div></form></div>
 </div></div>"""
 
-_EMP = {"direct": ("Direct", "ok"), "consultancy": ("Consultancy", "bad")}
-_REM = {"remote": ("Remote ✓", "ok"), "hybrid": ("Hybrid", "warn"), "onsite": ("On-site", "bad")}
+_EMP = {"direct": ("Direct employer", "ok"), "consultancy": ("Consultancy", "bad")}
+# HTTP codes that mean "the site blocks automated checks", not "dead link".
+_BLOCKED = ("HTTP 401", "HTTP 403", "HTTP 405", "HTTP 429", "HTTP 999")
+_REM = {"remote": ("Remote", "ok"), "hybrid": ("Hybrid", "warn"), "onsite": ("On-site", "bad")}
 
 
-def _ago(iso: str) -> str:
+def _parse(iso: str) -> Optional[datetime]:
     if not iso:
-        return ""
+        return None
     try:
-        dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(str(iso).strip().replace("Z", "+00:00"))
     except ValueError:
-        return iso[:10]
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    s = (datetime.now(timezone.utc) - dt).total_seconds()
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _ago(iso) -> str:
+    dt = iso if isinstance(iso, datetime) else _parse(iso)
+    if dt is None:
+        return str(iso or "")[:10]
+    s = max(0, (datetime.now(timezone.utc) - dt).total_seconds())
     if s < 3600:
-        return f"{max(1, int(s // 60))}m ago"
+        return f"{max(1, int(s // 60))} min ago"
     if s < 86400:
-        return f"{int(s // 3600)}h ago"
-    return f"{int(s // 86400)}d ago"
+        h = int(s // 3600)
+        return f"{h} hour{'s' if h != 1 else ''} ago"
+    d = int(s // 86400)
+    return "yesterday" if d == 1 else f"{d} days ago"
+
+
+def _when(r) -> tuple[str, str, datetime]:
+    """("Posted", "2 days ago", dt) from the posting date, else when found."""
+    dt = _parse(r["posted_at"])
+    if dt is not None:
+        return "Posted", _ago(dt), dt
+    found = _parse(r["first_seen"]) or datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return "Found", _ago(found), found
 
 
 def create_app(db_path: str) -> Flask:
@@ -176,6 +322,16 @@ def create_app(db_path: str) -> Flask:
         except ValueError:
             abort(400)
 
+    def _skills():
+        """{slug: skills on that person's base resume} for match ratings."""
+        out = {}
+        for p in list_people():
+            try:
+                out[p.slug] = resume_skills(base_resume_path(p.dir))
+            except Exception:
+                out[p.slug] = None
+        return out
+
     # These helpers return HTML; every value that can come from a job posting
     # goes through escape(), since postings are untrusted web content.
     def btn(key, label, endpoint, cls="", **fields):
@@ -185,29 +341,58 @@ def create_app(db_path: str) -> Flask:
                 f'<input type="hidden" name="t" value="{token}">{hidden}'
                 f'<button class="{escape(cls)}">{escape(label)}</button></form>')
 
+    def remote_of(r):
+        return r["remote_verified"] or ("remote" if r["workplace"] == "remote" else "")
+
+    def tags(r):
+        out = []
+        label, cls = _REM.get(remote_of(r), ("Remote not confirmed", "warn"))
+        out.append(f'<span class="tag {cls}">{label}</span>')
+        label, cls = _EMP.get(r["employer_type"] or "", ("Employer not verified", ""))
+        out.append(f'<span class="tag {cls}" title="{escape(r["employer_reason"] or "")}">{label}</span>')
+        for f in (r["flags"] or "").split(","):
+            f = f.strip()
+            if f and f.removeprefix("link ") not in _BLOCKED and f not in (
+                    "remote unconfirmed", "hybrid", "onsite"):
+                out.append(f'<span class="tag warn">{escape(f)}</span>')
+        if r["link_ok"] == 0 and (r["link_note"] or "") not in _BLOCKED:
+            out.append(f'<span class="tag bad">Link: {escape(r["link_note"] or "not working")}</span>')
+        return "".join(out)
+
+    def remote_text(r):
+        return {"remote": "Remote", "hybrid": "Hybrid (posting says)",
+                "onsite": "On-site (posting says)"}.get(remote_of(r), "Not confirmed")
+
+    def emp_text(r):
+        return {"direct": "Direct employer", "consultancy": "Consultancy / staffing"}.get(
+            r["employer_type"] or "", "Not verified")
+
     def resume_bits(key, p, a, detail):
         st = (a["tailor_state"] if a else "") or ""
         note = (a["tailor_note"] if a else "") or ""
         if st == "running":
-            return '<span class="b warn">tailoring…</span>'
+            return '<span class="st">Tailoring resume…</span>'
         if st == "error":
-            return (f'<span class="b bad" title="{escape(note)}">tailor failed</span>'
-                    + (f' <span class="mut">{escape(note)}</span>' if detail else ""))
+            return (f'<span class="st bad" title="{escape(note)}">Tailoring failed</span>'
+                    + (f' <span class="st">{escape(note)}</span>' if detail else ""))
         if a and a["resume_path"]:
             link = (f'<a href="{escape(url_for("resume", key=key, person=p.slug))}" '
                     f'target="_blank">tailored resume ↗</a>')
-            warn = (f' <span class="b warn" title="{escape(note)}">check</span>'
-                    if note.startswith("Check:") else "")
+            warn = (f' <span class="st" style="color:var(--warn)" title="{escape(note)}">'
+                    f'check wording</span>' if note.startswith("Check:") else "")
             return link + warn
-        return '<span class="mut">base resume</span>'
+        return '<span class="st">base resume</span>'
 
-    def person_line(r, p, a, detail):
+    def person_line(r, p, a, m, detail):
         key = r["dedup_key"]
         st = (a["status"] if a else "") or ""
         parts = [f'<span class="n">{escape(p.name)}</span>']
+        if m is not None and m.pct is not None:
+            parts.append(f'<span class="st">{m.pct}% match</span>')
         if st:
             when = f" {_ago(a['applied_at'])}" if st == "applied" and a["applied_at"] else ""
-            parts.append(f'<span class="b {_APP_BADGE.get(st, "")}">{escape(st)}{when}</span>')
+            cls = "bad" if st == "rejected" else "ok"
+            parts.append(f'<span class="st {cls}">{escape(st.capitalize())}{when}</span>')
             for label, new in _APP_NEXT.get(st, []):
                 parts.append(btn(key, label, "app_status", person=p.slug, status=new))
         else:
@@ -219,26 +404,15 @@ def create_app(db_path: str) -> Flask:
             parts.append(btn(key, "Mark applied", "app_status", person=p.slug, status="applied"))
         return '<div class="who">' + " ".join(parts) + "</div>"
 
-    def actions(r, detail=False):
-        key = r["dedup_key"]
-        st = r["status"] or "new"
-        out = [" ".join(btn(key, label, "status", status=new)
-                        for label, new in _JOB_NEXT.get(st, []))]
-        with _db(db_path) as db:
-            apps = db.apps(key)
-        if st == "approved" or apps:
-            for p in list_people():
-                out.append(person_line(r, p, apps.get(p.slug), detail))
-        return "".join(out)
+    def people_lines(r, apps, matches, detail=False):
+        if (r["status"] or "new") != "approved" and not apps:
+            return ""
+        return "".join(person_line(r, p, apps.get(p.slug), matches.get(p.slug), detail)
+                       for p in list_people())
 
-    def emp(r):
-        label, cls = _EMP.get(r["employer_type"] or "", ("Unverified", "mut"))
-        return f'<span class="b {cls}" title="{escape(r["employer_reason"] or "")}">{label}</span>'
-
-    def rem(r):
-        rv = r["remote_verified"] or ("remote" if r["workplace"] == "remote" else "")
-        label, cls = _REM.get(rv, ("Unconfirmed", "warn"))
-        return f'<span class="b {cls}">{label}</span>'
+    def job_actions(r):
+        return " ".join(btn(r["dedup_key"], label, "status", cls=cls, status=new)
+                        for label, new, cls in _JOB_NEXT.get(r["status"] or "new", []))
 
     def page(body_tpl, title="", refresh=None, **ctx):
         people = list_people()
@@ -246,9 +420,10 @@ def create_app(db_path: str) -> Flask:
             counts = db.tab_counts(len(people))
             by = db.applied_since_by_person(
                 (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(timespec="seconds"))
-        week = " · ".join(f"{p.name} {by.get(p.slug, 0)}" for p in people) or "0"
-        helpers = dict(ago=_ago, emp=emp, rem=rem, actions=actions, token=token,
-                       tabs=_TABS, counts=counts)
+        week = [(p.name, by.get(p.slug, 0)) for p in people] or [("You", 0)]
+        helpers = dict(tags=tags, job_actions=job_actions, token=token, tabs=_TABS,
+                       counts=counts, people=people, remote_text=remote_text,
+                       emp_text=emp_text, sorts=_SORTS)
         body = render_template_string(body_tpl, **helpers, **ctx)
         return render_template_string(_BASE, body=body, title=title, refresh=refresh,
                                       counts=counts, week=week, people=people,
@@ -266,13 +441,35 @@ def create_app(db_path: str) -> Flask:
     @app.get("/queue")
     def queue():
         status = request.args.get("status", "new")
-        if status not in STATUSES:
+        sort = request.args.get("sort", "newest")
+        if status not in STATUSES or sort not in _SORTS:
             abort(404)
+        people = list_people()
+        skills = _skills()
         with _db(db_path) as db:
-            rows = db.jobs_for_tab(status, len(list_people()))
+            rows = db.jobs_for_tab(status, len(people))
+            all_apps = {r["dedup_key"]: db.apps(r["dedup_key"]) for r in rows}
+        items = []
+        for r in rows:
+            text = f"{r['title'] or ''}\n{r['description'] or ''}"
+            matches = {p.slug: match(text, skills[p.slug]) for p in people
+                       if skills.get(p.slug) is not None}
+            label, when, dt = _when(r)
+            main = matches.get(people[0].slug) if people else None
+            best = max([m.pct or 0 for m in matches.values()] + [0])
+            items.append(dict(
+                r=r, when_label=label, when=when, dt=dt, remote=remote_of(r), best=best,
+                main=main, others=[(p, matches[p.slug]) for p in people[1:] if p.slug in matches],
+                lines=people_lines(r, all_apps[r["dedup_key"]], matches)))
+        if sort == "newest":
+            items.sort(key=lambda it: it["dt"], reverse=True)
+        elif sort == "match":
+            items.sort(key=lambda it: (it["best"], it["r"]["score"] or 0), reverse=True)
+        else:  # rows already come Tier 1 first, then by score
+            pass
         refresh = 5 if _running([r["dedup_key"] for r in rows]) else None
         return page(_QUEUE, title=status.capitalize(), refresh=refresh,
-                    rows=rows, status=status)
+                    items=items, status=status, sort=sort)
 
     def _row(key):
         with _db(db_path) as db:
@@ -284,17 +481,26 @@ def create_app(db_path: str) -> Flask:
     @app.get("/job/<key>")
     def job(key):
         r = _row(key)
+        people = list_people()
+        skills = _skills()
         with _db(db_path) as db:
             apps = db.apps(key)
+        text = f"{r['title'] or ''}\n{r['description'] or ''}"
+        matches = {p.slug: match(text, skills[p.slug]) for p in people
+                   if skills.get(p.slug) is not None}
+        mains = [(p, matches[p.slug]) for p in people if p.slug in matches]
         reviews = []
-        for p in list_people():
+        for p in people:
             a = apps.get(p.slug)
             rp = job_dir(key, p.dir) / "review.txt"
             if a and a["resume_path"] and rp.exists():
-                reviews.append((p, rp.read_text(encoding="utf-8")[:4000]))
+                reviews.append((p.slug, rp.read_text(encoding="utf-8")[:4000]))
+        label, when, _ = _when(r)
         back_tab = r["status"] if r["status"] in ("new", "approved", "skipped") else "applied"
         return page(_JOB, title=r["title"], refresh=5 if _running([key]) else None,
-                    r=r, reviews=reviews, back_tab=back_tab)
+                    r=r, mains=mains, reviews=reviews, back_tab=back_tab,
+                    when_label=label, when=when,
+                    lines=people_lines(r, apps, matches, detail=True))
 
     def _back(key):
         nxt = request.referrer or ""
@@ -350,8 +556,8 @@ def create_app(db_path: str) -> Flask:
                     db.update_app(key, p.slug, tailor_state="error", tailor_note=str(exc)[:500])
 
         threading.Thread(target=work, daemon=True).start()
-        flash(f"Tailoring {p.name}'s resume with Claude (your Pro plan)… this page "
-              "refreshes when it's done.")
+        flash(f"Tailoring {p.name}'s resume with Claude (your Pro plan). This page "
+              "refreshes when it's done, in about a minute.")
         return _back(key)
 
     @app.post("/job/<key>/apply")
@@ -366,7 +572,7 @@ def create_app(db_path: str) -> Flask:
                "--as", p.slug]
         applying[(key, p.slug)] = subprocess.Popen(
             cmd, cwd=str(Path(__file__).resolve().parent.parent))
-        flash(f"Browser opening as {p.name}. Click Fill on each form page, review, "
+        flash(f"Browser opening as {p.name}. Click Fill on each form page, review it, "
               "Submit yourself, then click “I submitted it” and refresh this page.")
         return _back(key)
 

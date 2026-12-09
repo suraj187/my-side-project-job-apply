@@ -512,7 +512,8 @@ def assisted_apply(db_path: str, dedup_key: str, person=None) -> str:
         if row is None:
             raise ValueError("job not found")
         resume = resume_for(db.app(dedup_key, who.slug), profile, who)
-        url, ats = row["url"], row["ats"] or ""
+        # Prefer the company's own apply page over the job-board listing.
+        url, ats = (row["apply_url"] or row["url"]), row["ats"] or ""
     finally:
         db.close()
 

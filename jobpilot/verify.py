@@ -92,6 +92,7 @@ _LD_RE = re.compile(
 class Verification:
     ok: bool = False             # link resolved to a live posting
     note: str = ""
+    blocked: bool = False        # site refused/timed out: unknown, NOT dead
     final_url: str = ""
     ats: str = "other"
     remote: str = "unknown"      # "remote" | "hybrid" | "onsite" | "unknown"
@@ -225,7 +226,7 @@ def ats_matches_company(final_url: str, ats: str, company: str) -> bool:
 
 
 def classify_employer(company: str, text: str, title: str, final_url: str,
-                      ats: str, criteria) -> tuple[str, str]:
+                      ats: str, criteria, direct_link: bool = False) -> tuple[str, str]:
     """Return (verdict, reason): "consultancy" | "direct" | "unknown"."""
     probe = Job(source="", title=title, company=company, url=final_url,
                 description=text[:4000])
@@ -246,6 +247,9 @@ def classify_employer(company: str, text: str, title: str, final_url: str,
         return "consultancy", f"client language: {', '.join(hits[:2])}"
     if ats_matches_company(final_url, ats, company):
         return "direct", f"posted on {company}'s own {ats} board"
+    if direct_link and ats not in ("linkedin", "indeed", "ziprecruiter", "dice",
+                                   "adzuna", "other"):
+        return "direct", f"applies on {company}'s own careers site ({ats})"
     if hits:
         return "unknown", f"mentions '{hits[0]}'"
     return "unknown", "not on the company's own careers site"
@@ -266,17 +270,25 @@ def _expired(posting: Optional[dict]) -> bool:
 # ----- main entry points ------------------------------------------------------
 
 def verify_job(job: Job, criteria, session: Optional[requests.Session] = None) -> Verification:
-    """Fetch the posting and fill a Verification. Never raises."""
-    v = Verification(final_url=job.url, ats=detect_ats(job.url))
+    """Fetch the posting and fill a Verification. Never raises.
+
+    Reads the company's own apply page (job.apply_url) when known: job boards
+    like LinkedIn/Indeed block automated reads (HTTP 403), careers sites
+    usually don't. A block or timeout means "couldn't check", not "dead".
+    """
+    target = job.apply_url or job.url
+    v = Verification(final_url=target, ats=detect_ats(target))
     getter = session or requests
     page = ""
     try:
-        resp = getter.get(job.url, headers=_HEADERS, timeout=_TIMEOUT,
+        resp = getter.get(target, headers=_HEADERS, timeout=_TIMEOUT,
                           allow_redirects=True)
-        v.final_url = resp.url or job.url
+        v.final_url = resp.url or target
         v.ats = detect_ats(v.final_url)
         page = resp.text or ""
-        if resp.status_code >= 400:
+        if resp.status_code in (401, 403, 405, 429, 999):
+            v.note, v.blocked = "site blocks automated checks", True
+        elif resp.status_code >= 400:
             v.note = f"HTTP {resp.status_code}"
         elif len(page) < _MIN_BYTES:
             v.note = "page looks empty"
@@ -285,8 +297,8 @@ def verify_job(job: Job, criteria, session: Optional[requests.Session] = None) -
         else:
             v.ok, v.note = True, "ok"
     except Exception as exc:
-        v.note = "unreachable"
-        log.debug("verify fetch failed for %s (%s)", job.url, exc)
+        v.note, v.blocked = "unreachable", True
+        log.debug("verify fetch failed for %s (%s)", target, exc)
 
     posting = find_job_posting(page)
     if posting and _expired(posting):
@@ -308,7 +320,8 @@ def verify_job(job: Job, criteria, session: Optional[requests.Session] = None) -
     text = "\n".join([job.description or "", ld_desc])
     v.remote = remote_from(posting, text or page_text, job.title)
     v.employer_type, v.employer_reason = classify_employer(
-        job.company, text or page_text, job.title, v.final_url, v.ats, criteria)
+        job.company, text or page_text, job.title, v.final_url, v.ats, criteria,
+        direct_link=bool(job.apply_url))
     return v
 
 
@@ -319,7 +332,7 @@ def apply_verification(job: Job, v: Verification) -> None:
     job.salary = v.salary
     job.employer_type = v.employer_type
     job.employer_reason = v.employer_reason
-    job.link_ok = v.ok
+    job.link_ok = None if v.blocked else v.ok
     job.link_note = v.note
     if v.description:
         job.description = v.description[:15000]

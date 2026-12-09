@@ -29,6 +29,7 @@ class Job:
     posted_at: str = ""              # ISO-ish string if available
     external_id: str = ""
     publisher: str = ""              # board it came from: "LinkedIn", "Indeed", ...
+    apply_url: str = ""              # the company's own apply page, when known
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
     # Filled in later by the pipeline:

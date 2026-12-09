@@ -7,6 +7,7 @@ Requires RapidAPI key. Aggregates LinkedIn, Indeed, Glassdoor, ZipRecruiter, etc
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 from typing import Any
 
 import requests
@@ -105,12 +106,43 @@ class JSearchSource(Source):
                 remote=bool(j.get("job_is_remote")),
                 workplace=self._workplace(j),
                 comp=self._extract_salary(j),
-                posted_at=j.get("job_posted_publish_date", ""),
+                posted_at=self._posted(j),
                 external_id=j.get("job_id", ""),
                 publisher=self._publisher(j),
+                apply_url=self._direct_link(j),
                 raw=j,
             ))
         return jobs
+
+    @staticmethod
+    def _posted(job: dict[str, Any]) -> str:
+        """ISO posting time. JSearch: job_posted_at_datetime_utc (preferred),
+        job_posted_at_timestamp (unix seconds)."""
+        iso = job.get("job_posted_at_datetime_utc") or job.get("job_posted_publish_date")
+        if iso:
+            return str(iso)
+        ts = job.get("job_posted_at_timestamp")
+        if ts:
+            try:
+                return datetime.fromtimestamp(int(ts), tz=timezone.utc).isoformat()
+            except (TypeError, ValueError, OSError):
+                pass
+        return ""
+
+    @staticmethod
+    def _direct_link(job: dict[str, Any]) -> str:
+        """The company's own apply page, if JSearch knows one. Job boards
+        (LinkedIn, Indeed, ...) block automated reads; a company careers page
+        usually doesn't, so verification and Apply use this link first."""
+        if job.get("job_apply_is_direct") and job.get("job_apply_link"):
+            return job["job_apply_link"]
+        for opt in job.get("apply_options") or []:
+            if not isinstance(opt, dict):
+                continue
+            link = opt.get("apply_link") or opt.get("link") or ""
+            if opt.get("is_direct") and link.startswith(("https://", "http://")):
+                return link
+        return ""
 
     def _publisher(self, job: dict[str, Any]) -> str:
         """Which board this came from. Prefer a Tier-1 board (LinkedIn/Indeed/
@@ -119,7 +151,9 @@ class JSearchSource(Source):
         primary = job.get("job_publisher", "") or ""
         options = job.get("apply_options") or []
         for opt in options:
-            pub = (opt.get("publisher", "") or "")
+            if not isinstance(opt, dict):
+                continue
+            pub = (opt.get("publisher") or opt.get("title") or "")
             if any(t in pub.lower() for t in _TIER1_PUBLISHERS):
                 return pub
         return primary

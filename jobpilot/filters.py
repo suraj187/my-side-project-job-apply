@@ -56,16 +56,53 @@ def is_sailpoint(job: Job, markers) -> bool:
     return any(m and m.lower() in blob for m in markers)
 
 
+# Large IT staffing / consulting / services firms that routinely post SailPoint
+# roles for their clients. Always applied, on top of consulting_firm_keywords.
+_BUILTIN_FIRMS = (
+    "accenture", "deloitte", "kpmg", "pwc", "pricewaterhouse", "ernst & young",
+    "capgemini", "cognizant", "infosys", "wipro", "tata consultancy", "tcs",
+    "hcl", "tech mahindra", "ltimindtree", "mphasis", "epam", "guidehouse",
+    "booz allen", "teksystems", "insight global", "robert half", "randstad",
+    "kforce", "apex systems", "experis", "collabera", "cybercoders",
+    "spectraforce", "intellibee", "akaasa", "apexon", "convergenz", "simeio",
+    "idmworks", "sdg corporation", "persistent systems",
+)
+# Company-name patterns that almost always mean IT staffing / consulting.
+_STAFFING_NAME_RE = re.compile(
+    r"\b(consult(ing|ants?|ancy)|staffing|recruit(ing|ers?|ment)|talent|workforce|"
+    r"infotech|manpower|outsourc\w*)\b|"
+    r"\b(it|tech|infotech|info) (solutions|associates|services|consultants)\b")
+# Phrases that only staffing / contract postings use.
+_STAFFING_RE = re.compile(
+    r"\bc2c\b|\bc2h\b|corp(oration)?[\s-]+to[\s-]+corp|\b1099\b|"
+    r"no\s+(3rd|third)[\s-]*part(y|ies)|contract[\s-]+to[\s-]+hire|"
+    r"\bour client\b|\bend client\b|on behalf of (our|a) client|"
+    # W2 only in a staffing sense ("W2 only", "must be on W2", "C2C/W2"),
+    # not e.g. "W-2 forms" in an HR/payroll system description.
+    r"(must be|only|be on|candidates?)\s+(on\s+)?w-?2\b|"
+    r"\bw-?2\s+(only|candidates?|basis|positions?|contract\w*|employment)\b")
+_TITLE_W2_RE = re.compile(r"\bw-?2\b")
+
+
 def detect_staffing(job: Job, firm_keywords, signals) -> tuple[bool, str]:
     """Detect staffing/consulting body-shops by firm name or staffing language.
 
-    Returns (is_staffing, why). Used to flag + demote (not drop) per user choice.
+    Returns (is_staffing, why).
     """
     company = _norm(job.company)
-    for firm in firm_keywords or []:
-        if firm and firm.lower() in company:
+    m = _STAFFING_NAME_RE.search(company)
+    if m:
+        return True, f"name: {m.group(0)}"
+    for firm in list(firm_keywords or []) + list(_BUILTIN_FIRMS):
+        f = (firm or "").lower()
+        if f and re.search(rf"(?<![a-z]){re.escape(f)}(?![a-z])", company):
             return True, f"firm: {firm}"
+    if _TITLE_W2_RE.search(_norm(job.title)):
+        return True, "signal: W2 in title"
     blob = " ".join([_norm(job.title), _norm(job.description[:1500])])
+    m = _STAFFING_RE.search(blob)
+    if m:
+        return True, f"signal: {m.group(0)}"
     for sig in signals or []:
         if sig and sig.lower() in blob:
             return True, f"signal: {sig}"

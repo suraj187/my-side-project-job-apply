@@ -137,6 +137,7 @@ def _cmd_people(args) -> None:
 
 def _cmd_verify(args) -> None:
     """Verify stored jobs that predate verification (or all with --all)."""
+    from .rank import rescore
     from .verify import verify_jobs
     settings = load_settings(args.criteria, args.companies)
     db = DB(args.db)
@@ -161,7 +162,7 @@ def _cmd_verify(args) -> None:
             # Only write what this check actually learned: a timeout or an
             # "unknown" must never erase what an earlier check found.
             prev = db.get(job.dedup_key)
-            fields = dict(link_ok=int(v.ok), link_note=v.note)
+            fields = dict(link_ok=None if v.blocked else int(v.ok), link_note=v.note)
             if v.ats != "other" or not prev["ats"]:
                 fields["ats"] = v.ats
             if v.remote != "unknown" or not prev["remote_verified"]:
@@ -174,6 +175,11 @@ def _cmd_verify(args) -> None:
             if v.description:
                 fields["description"] = v.description[:15000]
             db.update_fields(job.dedup_key, **fields)
+            # Recompute score + flags from what's now known (clears stale ones
+            # like "link HTTP 403" from before blocked sites were understood).
+            fresh = _row_to_job(db.get(job.dedup_key))
+            rescore([fresh], settings.criteria)
+            db.update_fields(job.dedup_key, score=fresh.score, flags=",".join(fresh.flags))
             if v.employer_type == "consultancy" and settings.criteria.drop_consultancies:
                 db.set_status(job.dedup_key, "skipped")
                 dropped += 1
@@ -194,6 +200,7 @@ def _row_to_job(row):
         remote=bool(r.get("remote", False)), workplace=r.get("workplace") or "",
         comp=r.get("comp") or "", posted_at=r.get("posted_at") or "",
         external_id=r.get("external_id") or "", publisher=r.get("publisher") or "",
+        apply_url=r.get("apply_url") or "",
         score=r.get("score") or 0, reason=r.get("reason") or "",
         flags=(r["flags"].split(",") if r.get("flags") else []),
         ats=r.get("ats") or "", remote_verified=r.get("remote_verified") or "",
