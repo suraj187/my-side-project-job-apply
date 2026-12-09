@@ -1,4 +1,11 @@
 requests>=2.31
 PyYAML>=6.0
-# Optional — only needed if you enable LLM scoring (criteria.yaml: llm.enabled: true)
+# Dashboard + resume PDF + assisted apply
+flask>=3.0
+markdown>=3.5
+playwright>=1.45        # then run once: python -m playwright install chromium
+# Tests (optional)
+pytest>=8.0
+# Optional — only needed if you enable LLM scoring (criteria.yaml: llm.enabled: true).
+# Not needed for tailoring: that uses the Claude Code CLI on your Pro plan.
 # anthropic>=0.40

@@ -185,3 +185,24 @@ def test_db_migrates_old_schema(tmp_path):
     db.set_status(j.dedup_key, "applied")
     assert db.get(j.dedup_key)["applied_at"]
     db.close()
+
+
+def test_cli_verify_never_erases_known_data(tmp_path, monkeypatch):
+    """A failed fetch ("unknown" everything) must not overwrite earlier findings."""
+    import argparse
+    from jobpilot import cli
+
+    dbp = str(tmp_path / "t.db")
+    db = DB(dbp)
+    j = Job(source="x", title="SailPoint Engineer", company="Acme", url="https://u",
+            employer_type="direct", employer_reason="own board", remote_verified="remote",
+            salary="$150,000/yr", ats="workday")
+    db.upsert(j)
+    db.close()
+    monkeypatch.setattr(V, "verify_jobs", lambda jobs, crit, max_workers=8: {
+        jobs[0].dedup_key: V.Verification(ok=False, note="unreachable")})
+    cli._cmd_verify(argparse.Namespace(db=dbp, all=True, criteria="", companies=""))
+    row = DB(dbp).get(j.dedup_key)
+    assert (row["employer_type"], row["remote_verified"], row["salary"], row["ats"]) == \
+        ("direct", "remote", "$150,000/yr", "workday")
+    assert row["link_ok"] == 0 and row["link_note"] == "unreachable"

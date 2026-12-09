@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Optional: keep the JobPilot dashboard running at http://127.0.0.1:8765.
+  Install:
+    cp docs/com.jobpilot.dashboard.plist.example ~/Library/LaunchAgents/com.jobpilot.dashboard.plist
+    launchctl load ~/Library/LaunchAgents/com.jobpilot.dashboard.plist
+  Remove:
+    launchctl unload ~/Library/LaunchAgents/com.jobpilot.dashboard.plist
+  PATH includes the usual places the `claude` CLI is installed so the Tailor
+  button can find it. If `which claude` prints somewhere else, add that folder.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.jobpilot.dashboard</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/surajshrestha/my-side-project-job-apply/venv/bin/python</string>
+    <string>-m</string>
+    <string>jobpilot.cli</string>
+    <string>--db</string>
+    <string>/Users/surajshrestha/.jobpilot.db</string>
+    <string>dashboard</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/surajshrestha/my-side-project-job-apply</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/Users/surajshrestha/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/surajshrestha/job-digests/dashboard.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/surajshrestha/job-digests/dashboard.log</string>
+</dict>
+</plist>

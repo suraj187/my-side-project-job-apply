@@ -1,0 +1,59 @@
+# Copy to profile/answers.yaml and fill in. profile/ is git-ignored, so your
+# details never get committed. The assisted-apply browser uses ONLY these
+# answers; anything it can't answer is outlined red for you to fill by hand.
+
+first_name: Jane
+last_name: Doe
+preferred_name: ""          # leave "" to skip
+email: jane@example.com
+phone: "555-010-0000"
+
+city: Austin
+state: TX
+country: United States
+zip: ""                     # leave "" if you don't want it filled
+address: ""
+
+linkedin: https://www.linkedin.com/in/your-profile
+github: ""
+website: ""
+
+current_company: Acme Bank
+current_title: IAM Engineer
+years_experience: "6"
+
+# Answer exactly how you want them submitted ("Yes" / "No").
+work_authorized_us: "Yes"
+needs_sponsorship: "No"
+willing_to_relocate: "No"
+
+salary_expectation: "150000"
+start_date: "2 weeks after offer"
+how_did_you_hear: "LinkedIn"
+
+# Base resume PDF, uploaded when a job has no tailored PDF yet.
+resume_pdf: profile/resume.pdf
+
+# Voluntary EEO questions. Default is to decline; change only if you want to.
+eeo:
+  gender: "Decline to self-identify"
+  hispanic: "Decline to self-identify"
+  race: "Decline to self-identify"
+  veteran: "I don't wish to answer"
+  disability: "I don't wish to answer"
+
+# Your answers to questions that come up a lot. "match" is a regular
+# expression (case-insensitive) checked against the question text, before the
+# built-in rules. First match wins.
+custom:
+  - match: "security clearance|clearance"
+    answer: "No"
+  # "How many years..." must come before the yes/no questions below.
+  - match: "(how many|number of) years.*(sailpoint|identityiq|\\biiq\\b|\\bisc\\b|identitynow)|years of (sailpoint|identityiq|iiq|isc)"
+    answer: "6"
+  - match: "(do you have|have you).*(identityiq|\\biiq\\b)"
+    answer: "Yes"
+  - match: "(do you have|have you).*(identity security cloud|identitynow|\\bisc\\b)"
+    answer: "Yes"
+  - match: "non-?compete"
+    answer: "No"

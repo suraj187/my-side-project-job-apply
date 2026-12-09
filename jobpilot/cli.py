@@ -123,9 +123,19 @@ def _cmd_verify(args) -> None:
                 v.employer_type, v.employer_reason = cached["verdict"], "marked by you"
             elif v.employer_type in ("direct", "consultancy"):
                 db.set_company_verdict(job.company, v.employer_type, v.employer_reason)
-            fields = dict(ats=v.ats, remote_verified=v.remote, salary=v.salary,
-                          employer_type=v.employer_type, employer_reason=v.employer_reason,
-                          link_ok=int(v.ok), link_note=v.note)
+            # Only write what this check actually learned: a timeout or an
+            # "unknown" must never erase what an earlier check found.
+            prev = db.get(job.dedup_key)
+            fields = dict(link_ok=int(v.ok), link_note=v.note)
+            if v.ats != "other" or not prev["ats"]:
+                fields["ats"] = v.ats
+            if v.remote != "unknown" or not prev["remote_verified"]:
+                fields["remote_verified"] = v.remote
+            if v.salary:
+                fields["salary"] = v.salary
+            if v.employer_type != "unknown" or not prev["employer_type"]:
+                fields["employer_type"] = v.employer_type
+                fields["employer_reason"] = v.employer_reason
             if v.description:
                 fields["description"] = v.description[:15000]
             db.update_fields(job.dedup_key, **fields)

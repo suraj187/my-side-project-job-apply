@@ -1,4 +1,6 @@
 # User-specific config (copy from the .example files)
+# profile/ holds your resume, answers and tailored resumes: never commit it.
+profile/
 config/criteria.yaml
 config/companies.yaml
 
